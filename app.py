@@ -8,7 +8,8 @@ import fact_route as fr
 import llm_providers as llm
 
 import truth_seeker_fidelity as fid
-from sieve_pipeline import (apply_mutation, attack_order, attack_prompt, attack_report, classify_prompt, condition_conflicts, confirm,
+from sieve_pipeline import (apply_mutation, attack_order, attack_prompt, consent_from_answers,
+                            mark_constraints, pick_questions, attack_report, classify_prompt, condition_conflicts, confirm,
                             conflicts_prompt, describe_mutation, extract_json, judge_verdicts_from, normalize_graph,
                             parse_attack, parse_classification, parse_conflicts, requirement_conflicts, run_sieve)
 
@@ -129,6 +130,67 @@ if btn_clear:
     st.session_state.fact_state = None
     reset_choices()
     st.rerun()
+
+# ==================== Атака, повторна атака, сито (спільне для обох фаз) ====================
+SYS_RED = "Ти суворий Red Team аналітик. Відповідаєш українською і лише JSON-об'єктом."
+
+
+def attack_node(state, nid):
+    """Атака на вузол з урахуванням відповідей користувача про його обставини (state["answers"])."""
+    node = state["graph_0"][nid]
+    answers = state.setdefault("answers", {}).get(nid, [])
+    try:
+        raw_attack = call_llm(
+            [{"role": "system", "content": SYS_RED},
+             {"role": "user", "content": attack_prompt(state["hypothesis"], state["requirements"], node,
+                                                       state.get("focus", ""), answers=answers)}],
+            model=attack_model, temperature=temperature, json_mode=True)
+        state["attacks"][nid] = parse_attack(raw_attack, node)
+    except Exception as err:
+        state["attacks"][nid] = {"analysis": f"⚠️ Помилка атаки: {err}", "assumptions": [], "questions": [],
+                                 "p_attack": None, "mutation": None, "warnings": []}
+    state["attacks"][nid]["answers"] = list(answers)
+
+
+def reattack_changed(state, nids) -> int:
+    """Повторна атака на змінені вузли — лише вона може знизити ризик після мутації (крок 2б)."""
+    done = 0
+    for nid in nids:
+        a = state["attacks"].get(nid) or {}
+        if not a.get("mutation") or a.get("arithmetic_errors"):
+            state["reattacks"].pop(nid, None)
+            continue
+        new = apply_mutation(state["graph_0"][nid], a["mutation"])
+        if new is None or new is state["graph_0"][nid]:
+            state["reattacks"].pop(nid, None)
+            continue
+        with st.spinner(f"⏳ Перевіряю змінене твердження {nid}..."):
+            try:
+                raw_re = call_llm(
+                    [{"role": "system", "content": SYS_RED},
+                     {"role": "user", "content": attack_prompt(
+                         state["hypothesis"], state["requirements"], new,
+                         "Це твердження вже виправлено після попередньої атаки. Оціни, чи воно тепер реалістичне "
+                         "і чи числа відповідають умовам; mutation постав null.",
+                         answers=state.get("answers", {}).get(nid, []))}],
+                    model=verify_model, temperature=temperature, json_mode=True)
+                state["reattacks"][nid] = parse_attack(raw_re, new)
+                done += 1
+            except Exception as err:
+                log("warning", f"⚠️ Повторна атака на {nid} не вдалася: {type(err).__name__}")
+    return done
+
+
+def compute_sieve(state):
+    try:
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        state["sieve"] = run_sieve(state["graph_0"], state["attacks"], now, reattacks=state.get("reattacks"),
+                                   requirements=state["requirements"], allow_relax=state.get("allow_relax", set()))
+    except Exception as e:
+        state["sieve"] = None
+        log("error", f"❌ Помилка сита: {type(e).__name__}: {e}")
+        log("code", traceback.format_exc())
+
 
 # ==================== ОСНОВНИЙ ПОТІК ====================
 if btn_run_analysis:
@@ -284,70 +346,39 @@ if btn_run_analysis:
                     except Exception as e:
                         log("warning", f"⚠️ Не вдалося перевірити сумісність вимог: {type(e).__name__}")
 
-        # КРОК 2: Red Team — структурована атака на кожен вузол
+        # КРОК 2: Red Team — структурована атака на кожен вузол (крім вузлів-обмежень користувача)
         if state:
-            node_ids, skipped = attack_order(state["graph_0"], state["requirements"], int(max_nodes))
+            state["focus"] = attack_focus
+            state["constraint_nodes"] = mark_constraints(state["graph_0"], state["requirements"])
+            if state["constraint_nodes"]:
+                log("info", f"🔒 Не атакую ваші обмеження (це рамка плану, а не твердження): "
+                            f"{', '.join(state['constraint_nodes'])}.")
+            attackable = {k: v for k, v in state["graph_0"].items() if k not in state["constraint_nodes"]}
+            node_ids, skipped = attack_order(attackable, state["requirements"], int(max_nodes))
             if skipped:
                 log("warning", f"⚠️ Не атаковано через ліміт вузлів: {', '.join(skipped)}. "
                                "Їхня довіра — лише апріорна оцінка моделі; збільште ліміт, щоб перевірити.")
             progress = st.progress(0.0, text="⏳ Крок 2/3: Red Team атакує вузли...")
             for i, node_id in enumerate(node_ids, 1):
-                node = state["graph_0"][node_id]
-                try:
-                    raw_attack = call_llm(
-                        [
-                            {"role": "system", "content": "Ти суворий Red Team аналітик. Відповідаєш українською і лише JSON-об'єктом."},
-                            {"role": "user", "content": attack_prompt(user_hypothesis, state["requirements"], node, attack_focus)},
-                        ],
-                        model=attack_model, temperature=temperature, json_mode=True,
-                    )
-                    state["attacks"][node_id] = parse_attack(raw_attack, node)
-                except Exception as err:
-                    state["attacks"][node_id] = {"analysis": f"⚠️ Помилка атаки: {err}", "assumptions": [],
-                                                 "p_attack": None, "mutation": None, "warnings": []}
+                attack_node(state, node_id)
                 progress.progress(i / len(node_ids), text=f"⏳ Крок 2/3: атакую {node_id} ({i}/{len(node_ids)})")
             progress.empty()
+            if not node_ids:
+                log("warning", "⚠️ Жодного вузла не атаковано: граф містить лише ваші обмеження. "
+                               "Висновок сита нічого не перевіряє — опишіть, ЯК ви плануєте досягти мети.")
             n_mut = sum(1 for a in state["attacks"].values() if a.get("mutation"))
             log("success", f"✅ Red Team: {len(node_ids)} атак, {n_mut} запропонованих мутацій.")
-
-            # КРОК 2б: повторна атака на змінені вузли — лише вона може знизити ризик після мутації
             state["reattacks"] = {}
-            changed = []
-            for nid in node_ids:
-                a = state["attacks"][nid]
-                if not a.get("mutation") or a.get("arithmetic_errors"):
-                    continue
-                new = apply_mutation(state["graph_0"][nid], a["mutation"])
-                if new is not None and new is not state["graph_0"][nid]:
-                    changed.append((nid, new))
-            for i, (nid, new) in enumerate(changed, 1):
-                with st.spinner(f"⏳ Перевіряю змінене твердження {nid} ({i}/{len(changed)})..."):
-                    try:
-                        raw_re = call_llm(
-                            [{"role": "system", "content": "Ти суворий Red Team аналітик. Відповідаєш українською і лише JSON-об'єктом."},
-                             {"role": "user", "content": attack_prompt(
-                                 user_hypothesis, state["requirements"], new,
-                                 "Це твердження вже виправлено після попередньої атаки. Оціни, чи воно тепер "
-                                 "реалістичне; mutation постав null.")}],
-                            model=verify_model, temperature=temperature, json_mode=True)
-                        state["reattacks"][nid] = parse_attack(raw_re, new)
-                    except Exception as err:
-                        log("warning", f"⚠️ Повторна атака на {nid} не вдалася: {type(err).__name__}")
-            if changed:
-                log("success", f"✅ Повторно перевірено змінених тверджень: {len(state['reattacks'])}/{len(changed)}.")
+            n_re = reattack_changed(state, node_ids)
+            if n_re:
+                log("success", f"✅ Повторно перевірено змінених тверджень: {n_re}.")
 
         # КРОК 3: Сито — мутації -> Ledger -> P(успіх) (L9)
         if state:
             with st.spinner("⏳ Крок 3/3: Застосовую мутації і рахую P(успіх)..."):
-                try:
-                    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    state["sieve"] = run_sieve(state["graph_0"], state["attacks"], now,
-                                               reattacks=state.get("reattacks"), requirements=state["requirements"])
-                    log("success", f"✅ Сито: застосовано мутацій — {len(state['sieve'].applied)}.")
-                except Exception as e:
-                    state["sieve"] = None
-                    log("error", f"❌ Помилка сита: {type(e).__name__}: {e}")
-                    log("code", traceback.format_exc())
+                compute_sieve(state)
+            if state.get("sieve"):
+                log("success", f"✅ Сито: застосовано мутацій — {len(state['sieve'].applied)}.")
 
         st.session_state.graph_state = state
         st.session_state.analysis_complete = state is not None
@@ -404,6 +435,7 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
     try:
         probe = fid.fidelity(reqs, state["graph_0"], run.graph_n, run.ledger, judge_verdicts=verdicts)
         approved = {c["concession_id"] for c in probe.concessions if st.session_state.get(f"ok_{c['concession_id']}")}
+        approved |= consent_from_answers(run, probe.concessions)
         res = fid.fidelity(reqs, state["graph_0"], run.graph_n, run.ledger, approved=approved, judge_verdicts=verdicts)
     except Exception as e:
         st.error(f"❌ Помилка в fid.fidelity: {type(e).__name__}: {e}")
@@ -437,10 +469,15 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
         st.error("❌ План відхилено: мутації послаблюють MUST-вимоги, і ви цього не погодили.")
     elif gate_val == "NEEDS_REVIEW":
         st.warning("🟡 Потрібна перевірка: підтвердьте вимоги нижче або перегляньте зачеплені вимоги.")
+    elif not state["attacks"]:
+        st.warning("🟡 Жодного твердження не перевірено — «пройшов» тут нічого не означає.")
     elif gate_val == "PASS_WITH_CONSENT":
         st.success("✅ План пройшов із вашою згодою на поступки.")
     else:
         st.success("✅ План пройшов без поступок.")
+    if run.questions:
+        st.warning("❓ Є питання про ваші обмеження без відповіді (нижче). Поки ви не відповіли, висновок "
+                   "стосується плану без запропонованих змін, а ризик, який їх спричинив, лишається відкритим.")
     for r in res.gate.get("reasons", []):
         st.markdown(f"- **{r.get('rule', '?')}** ({r.get('requirement_id', '')}): {r.get('detail', '')}")
 
@@ -456,6 +493,53 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
             tag = "перевірено застосунком" if c["source"] == "CHECKED" else "оцінка моделі (T4), перевірте самі"
             ta, tb = req_by_id[c["a"]]["text"], req_by_id[c["b"]]["text"]
             st.warning(f"**{c['a']}** «{ta}» ↔ **{c['b']}** «{tb}»: {c['reason']} _({tag})_")
+
+    # --- Питання до користувача (фаза 2)
+    answered = state.setdefault("answered", {})
+    open_qs = [q for q in pick_questions(state["graph_0"], state["attacks"], state["requirements"], run, limit=3 + len(answered))
+               if q["id"] not in answered][:3]
+    if open_qs:
+        st.divider()
+        st.subheader("❓ Питання до вас")
+        st.caption("Сито не вгадує те, що знаєте лише ви. Про власні обставини ваша відповідь — факт; "
+                   "про світ — ні: там потрібне джерело (режим «Факти»). «Не знаю» — нормальна відповідь.")
+        for q in open_qs:
+            if q["kind"] == "RELAX_CONSTRAINT":
+                st.radio(f"🔒 {q['text']}", ("Не знаю", "Так", "Ні"), horizontal=True, key=f"ans_{q['id']}")
+            else:
+                st.text_input(f"🙋 {q['node_id']}: {q['text']}", key=f"ans_{q['id']}",
+                              placeholder="Ваша відповідь або «не знаю»")
+        if st.button("🔁 Перерахувати з відповідями", type="primary"):
+            to_attack = set()
+            for q in open_qs:
+                ans = str(st.session_state.get(f"ans_{q['id']}") or "").strip()
+                if not ans or ans.lower() in ("не знаю", "незнаю"):
+                    continue
+                answered[q["id"]] = ans
+                if q["kind"] == "RELAX_CONSTRAINT":
+                    if ans == "Так":
+                        state.setdefault("allow_relax", set()).add(q["id"])
+                else:
+                    state.setdefault("answers", {}).setdefault(q["node_id"], []).append((q["text"], ans))
+                    to_attack.add(q["node_id"])
+            for nid in sorted(to_attack):
+                with st.spinner(f"⏳ Атакую {nid} з урахуванням ваших відповідей..."):
+                    attack_node(state, nid)
+            reattack_changed(state, sorted(to_attack))
+            compute_sieve(state)
+            if state.get("sieve"):
+                log("info", f"🔁 Перераховано з вашими відповідями: застосовано мутацій — {len(state['sieve'].applied)}"
+                            + (f", повторно атаковано: {', '.join(sorted(to_attack))}" if to_attack else "") + ".")
+            st.session_state.graph_state = state
+            st.rerun()
+    if answered:
+        with st.expander(f"Висновки спираються на ваші відповіді ({len(answered)})"):
+            for nid, pairs in sorted(state.get("answers", {}).items()):
+                for qq, aa in pairs:
+                    st.markdown(f"- **{nid}** · {qq} — _{aa}_")
+            for nid in run.relaxed or []:
+                st.markdown(f"- **{nid}** · обмеження змінено за вашою згодою: "
+                            + describe_mutation(state["graph_0"][nid], run.graph_n.get(nid)))
 
     # --- Поступки
     st.divider()
@@ -529,6 +613,10 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
                     st.markdown("**Припущення (перевірити):**")
                     for x in a["assumptions"]:
                         st.markdown(f"- {x}")
+                if a.get("answers"):
+                    st.markdown("**Ваші відповіді (висновок спирається на них):**")
+                    for qq, aa in a["answers"]:
+                        st.markdown(f"- {qq} — _{aa}_")
                 if nid in run.applied:
                     st.warning("Мутація: " + describe_mutation(node, run.graph_n.get(nid)))
                     ra = state.get("reattacks", {}).get(nid)

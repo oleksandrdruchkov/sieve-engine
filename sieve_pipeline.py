@@ -191,7 +191,13 @@ def _fmt_q(q):
     return f"{q['metric']} {q['comparator']} {q['value']:g} {q['unit']}".strip()
 
 
-def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = "") -> str:
+def user_constraints(requirements: list) -> list:
+    """Критерії вимог, які користувач сказав сам (USER_STATED): їх не змінює ні Red Team, ні сито."""
+    return [(r["id"], c) for r in requirements if r.get("source") == "USER_STATED" for c in r.get("criteria", [])]
+
+
+def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = "", answers=None) -> str:
+    """answers: [(питання, відповідь)] — відповіді користувача про його власні обставини."""
     reqs = "\n".join(
         f"- {r['id']} [{r['priority']}] {r['text']}"
         + (f" (критерії: {'; '.join(_fmt_q(c) for c in r['criteria'])})" if r.get("criteria") else "")
@@ -202,6 +208,13 @@ def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = 
     serves = ", ".join(node.get("serves", [])) or "жодній"
     metrics = "; ".join(f'"{q["metric"]}" {q["comparator"]} ({q["unit"] or "без одиниць"})'
                         for q in node.get("quantities", [])) or "немає (лише умови або DROP)"
+    fixed = "; ".join(f"{rid}: {_fmt_q(c)}" for rid, c in user_constraints(requirements)) or "немає"
+    told = "\n".join(f"- Питання: {q}\n  Відповідь: {a}" for q, a in (answers or []))
+    told = (f"""
+Відповіді користувача про його власні обставини (це факти про нього, приймай їх; факти про світ
+з цих відповідей не бери — їх треба перевіряти):
+{told}
+""" if told else "")
     return f"""Ти — Red Team аналітик. Атакуєш ОДНЕ твердження плану.
 
 <hypothesis>
@@ -216,6 +229,8 @@ def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = 
 Обслуговує вимоги: {serves}
 Походження твердження: {origin}
 
+Обмеження, які поставив сам користувач (НЕ змінюй їх у мутації): {fixed}
+{told}
 Правила:
 1. Пиши українською.
 2. Спирайся лише на числа з гіпотези і вимог. Не вигадуй досліджень, статистики чи джерел.
@@ -229,12 +244,23 @@ def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = 
 4. Мутація — ОДНА, найкраща. Альтернативи описуй лише в "analysis".
    Змінювати можна тільки ці метрики вузла: {metrics}.
    Якщо потрібна зміна величини, якої тут немає (наприклад, строку), опиши її як нову умову.
+5. Обмеження користувача — це рамка, а не вада. Не пропонуй просто їх послабити («збільшити бюджет»).
+   Шукай інший спосіб досягти мети в цих рамках. Якщо такого немає, прямо напиши в "analysis",
+   що вимоги несумісні, а мутацію постав null.
+6. Числа мутації рахуй саме для сценарію з її умов: якщо умова — «вживане обладнання», ціна має
+   бути ціною вживаного, а не нового.
+7. Для кожної грошової суми вказуй період: разово, на місяць або на рік. Не додавай суми з різними
+   періодами, не звівши їх до одного (наприклад, «старт + перший місяць»).
+8. Якщо вада залежить від обставини самого користувача, яку знає лише він (час, гроші, навички,
+   документи), не вгадуй — постав нейтральне питання в "questions_for_user" (до 2), напр.
+   «Скільки годин на тиждень ви реально маєте?», а не «Ви ж маєте 10 годин?».
 {('Фокус атаки: ' + focus.strip()) if focus.strip() else ''}
 
 Поверни лише JSON-об'єкт:
 {{"analysis": "2-3 абзаци: вада і яку вимогу вона зачіпає",
   "assumptions": ["припущення 1 — як перевірити", "..."],
   "p_attack": число 0..1 — ймовірність, що твердження в нинішньому вигляді хибне,
+  "questions_for_user": ["нейтральне питання про обставину користувача"] або [],
   "mutation": null або {{"action": "REVISE" або "DROP",
                "quantities": [{{"metric": "...", "comparator": "...", "value": число, "unit": "..."}}],
                "add_conditions": ["умова, за якої твердження справджується"],
@@ -278,7 +304,7 @@ def parse_attack(raw: str, node: dict) -> dict:
         data = extract_json(raw)
     except Exception:
         text = re.sub(r"<think>[\s\S]*?</think>", "", raw or "").strip()
-        return {"analysis": text, "assumptions": [], "p_attack": None, "mutation": None,
+        return {"analysis": text, "assumptions": [], "p_attack": None, "mutation": None, "questions": [],
                 "warnings": ["відповідь не JSON — показано як текст, мутації немає"],
                 "arithmetic_errors": check_arithmetic(text)}
     try:
@@ -305,7 +331,10 @@ def parse_attack(raw: str, node: dict) -> dict:
                      "remove_scope": [str(x).strip() for x in mut.get("remove_scope") or [] if str(x).strip()]}
     analysis = str(data.get("analysis", "")).strip()
     assumptions = [str(x).strip() for x in data.get("assumptions") or [] if str(x).strip()]
+    qs_raw = data.get("questions_for_user") or []
+    questions = [str(x).strip() for x in (qs_raw if isinstance(qs_raw, list) else []) if str(x).strip()][:2]
     return {"analysis": analysis, "assumptions": assumptions, "p_attack": p, "mutation": clean,
+            "questions": questions,
             "warnings": warnings, "arithmetic_errors": check_arithmetic("\n".join([analysis] + assumptions))}
 
 
@@ -384,14 +413,44 @@ class SieveRun:
     blocked: dict = None   # node_id -> причина, чому мутацію не застосовано
     unverified: list = None  # змінені вузли без повторної атаки: ризик лишився як був
     lost: list = None      # MUST-вимоги без жодного вузла після мутацій
+    questions: list = None   # мутації, що порушили б обмеження користувача: рішення за ним
+    relaxed: list = None     # вузли, де обмеження змінено за згодою користувача
 
 
-def run_sieve(graph_0: dict, attacks: dict, now: str, reattacks=None, requirements=None) -> SieveRun:
+def constraint_breaks(old: dict, new, requirements) -> list:
+    """Які обмеження користувача (USER_STATED-критерії) порушить заміна old -> new.
+    Порушення — коли нове значення вузла вже не задовольняє критерій, а старе задовольняло.
+    DROP вузла сюди не входить: його ціну рахує fidelity (DROPPED_REQUIREMENT)."""
+    if new is None or not requirements:
+        return []
+    out = []
+    old_v = {(q["metric"], q["comparator"], q["unit"]): q["value"] for q in old.get("quantities", [])}
+    for q in new.get("quantities", []):
+        key = (q["metric"], q["comparator"], q["unit"])
+        for rid, c in user_constraints(requirements):
+            if rid not in old.get("serves", []) or key != (c["metric"], c["comparator"], c["unit"]):
+                continue
+            if key in old_v and fid._met(c, old_v[key]) and not fid._met(c, q["value"]):
+                out.append({"requirement_id": rid, "metric": c["metric"], "comparator": c["comparator"],
+                            "unit": c["unit"], "limit": c["value"], "from": old_v[key], "to": q["value"]})
+    return out
+
+
+def question_id(node_id: str, text: str) -> str:
+    return f"q-{node_id}-{fid.sha(text)[:8]}"
+
+
+def run_sieve(graph_0: dict, attacks: dict, now: str, reattacks=None, requirements=None,
+              allow_relax=()) -> SieveRun:
     """attacks: {node_id: parse_attack(...)}.
     reattacks: {node_id: parse_attack(...)} — атака на ВЖЕ ЗМІНЕНИЙ вузол. Лише вона може змінити ризик
     вузла після мутації. Без неї атака лишається відкритою з тим самим p_attack (мутацію ніхто не перевірив).
-    Мутація з помилкою в розрахунках Red Team не застосовується."""
+    Мутація з помилкою в розрахунках Red Team не застосовується.
+    Мутація, що порушує обмеження користувача (USER_STATED-критерій), застосовується лише якщо id саме
+    цього питання (вузол + текст із новим значенням) є в allow_relax; інакше вона стає питанням у
+    SieveRun.questions. Згода на 3000 € не поширюється на іншу пропозицію, напр. 5000 €."""
     reattacks = reattacks or {}
+    allow_relax, questions, relaxed = set(allow_relax), [], []
     graph = copy.deepcopy(graph_0)
     open_attacks = {nid: a["p_attack"] for nid, a in attacks.items() if a.get("p_attack") is not None}
     ledger, applied, blocked, unverified = [], [], {}, []
@@ -408,6 +467,21 @@ def run_sieve(graph_0: dict, attacks: dict, now: str, reattacks=None, requiremen
         new = apply_mutation(old, atk.get("mutation"))
         if new is old:
             continue
+        breaks = constraint_breaks(old, new, requirements)
+        if breaks:
+            text = "; ".join(f"Чи готові змінити вашу вимогу {b['requirement_id']}: {b['metric']} "
+                             f"{b['comparator']} {b['limit']:g} {b['unit']} → {b['to']:g} {b['unit']}?".replace("  ", " ")
+                             for b in breaks)
+            if new.get("conditions") != old.get("conditions"):
+                text += " (за умов: " + "; ".join(sorted(set(new["conditions"]) - set(old.get("conditions", [])))) + ")"
+            qid = question_id(nid, text)
+            if qid in allow_relax:
+                relaxed.append(nid)
+            else:
+                questions.append({"id": qid, "kind": "RELAX_CONSTRAINT", "node_id": nid, "text": text,
+                                  "breaks": breaks})
+                blocked[nid] = "мутація порушує вашу вимогу — потрібна ваша відповідь"
+                continue
         before = P()
         if new is None:
             del graph[nid]
@@ -430,7 +504,61 @@ def run_sieve(graph_0: dict, attacks: dict, now: str, reattacks=None, requiremen
                          apply_status="APPLIED", executor=ORCH, payload=payload)
         applied.append(nid)
     return SieveRun(graph, ledger, p_start, P(), applied, blocked, unverified,
-                    lost_musts(requirements, graph_0, graph))
+                    lost_musts(requirements, graph_0, graph), questions, relaxed)
+
+
+def consent_from_answers(run: SieveRun, concessions: list, allowed_nodes=None) -> set:
+    """Відповідь «так» на зміну обмеження = згода на поступки, які спричинила саме ця мутація.
+    Поступка, до якої доклалися й інші мутації, автоматично не погоджується."""
+    if allowed_nodes is None:
+        allowed_nodes = run.relaxed or []
+    rec = {r["payload"]["nodes_removed"][0]["node_id"]: r["record_id"] for r in run.ledger}
+    ok = {rec[n] for n in allowed_nodes if n in rec}
+    return {c["concession_id"] for c in concessions
+            if (c.get("caused_by") or {}).get("mutation_record_ids")
+            and set(c["caused_by"]["mutation_record_ids"]) <= ok}
+
+
+def mark_constraints(graph: dict, requirements: list) -> list:
+    """Вузли, які лише повторюють обмеження користувача. Їх не атакують: обмеження — рамка плану,
+    а не твердження про спосіб.
+    Вузол — обмеження, лише якщо КОЖНА вимога, якій він служить, — USER_STATED з критерієм, і вузол
+    повторює саме ці критерії. Вузол, що служить ще й іншій меті («відкрити заклад»), — це спосіб, його атакують."""
+    fixed = {(rid, c["metric"], c["comparator"], c["unit"], c["value"]) for rid, c in user_constraints(requirements)}
+    with_crit = {rid for rid, _ in user_constraints(requirements)}
+    out = []
+    for nid, n in graph.items():
+        qs, serves = n.get("quantities", []), n.get("serves", [])
+        if not qs or not serves or not set(serves) <= with_crit:
+            continue
+        if all(any((rid, q["metric"], q["comparator"], q["unit"], q["value"]) in fixed for rid in serves) for q in qs):
+            out.append(nid)
+    return sorted(out)
+
+
+def question_impact(graph: dict, attacks: dict, requirements, node_id: str) -> float:
+    """Наскільки зросла б P(успіх), якби ризик вузла зник: верхня межа цінності відповіді."""
+    opened = {n: a["p_attack"] for n, a in attacks.items() if a.get("p_attack") is not None}
+    closed = {n: p for n, p in opened.items() if n != node_id}
+    return p_success(graph, closed, requirements) - p_success(graph, opened, requirements)
+
+
+def pick_questions(graph: dict, attacks: dict, requirements, run: SieveRun, limit: int = 3) -> list:
+    """До limit питань: спершу зміни обмежень (без відповіді план стоїть), далі питання Red Team
+    про обставини користувача — за спаданням впливу на P(успіх)."""
+    qs = [dict(q, impact=None) for q in (run.questions or [])]
+    personal = []
+    for nid, a in attacks.items():
+        for text in a.get("questions") or []:
+            personal.append({"id": question_id(nid, text), "kind": "PERSONAL_FACT", "node_id": nid,
+                             "text": text, "impact": question_impact(graph, attacks, requirements, nid)})
+    personal.sort(key=lambda q: (-q["impact"], q["id"]))
+    seen, out = set(), []
+    for q in qs + personal:
+        if q["id"] not in seen:
+            seen.add(q["id"])
+            out.append(q)
+    return out[:limit]
 
 
 def attack_order(graph: dict, requirements: list, limit: int):
@@ -525,6 +653,11 @@ def attack_report(node: dict, attack: dict, run) -> str:
         L += [f"- «{e['expression']}» — насправді {_fmt_num(e['actual'])}" for e in attack["arithmetic_errors"]]
     if attack.get("assumptions"):
         L += ["", "## Припущення (перевірити)", ""] + [f"- {x}" for x in attack["assumptions"]]
+    if attack.get("answers"):
+        L += ["", "## Відповіді користувача (висновок спирається на його слова)", ""]
+        L += [f"- {q} — {ans}" for q, ans in attack["answers"]]
+    if attack.get("questions"):
+        L += ["", "## Питання до користувача", ""] + [f"- {x}" for x in attack["questions"]]
     L += ["", "## Мутація", ""]
     if nid in run.applied:
         L.append("Застосовано: " + describe_mutation(node, run.graph_n.get(nid)))

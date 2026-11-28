@@ -3,6 +3,7 @@
 Запуск:  python3 test_pipeline.py  (код виходу 1 при провалах). Streamlit і Groq не потрібні.
 """
 import ast
+import json
 import copy
 import inspect
 import os
@@ -368,6 +369,70 @@ expect("DROP зайвого вузла (MUST має інших виконавц�
 sel, skip = sp.attack_order(dg, dreq, 2)
 expect("при ліміті спершу атакуються вузли MUST, потім ті, від яких залежать інші",
        sel == ["n-2", "n-3"] and skip == ["n-1"], f"{sel} / {skip}")
+
+print("\nP14. Обмеження користувача і питання до нього (сценарій: заклад у Дубліні за 500 €)")
+HYP_B = "Хочу відкрити заклад громадського харчування в Дубліні з бюджетом до 500 євро."
+breq, bg, _ = normalize_graph({
+    "requirements": [
+        {"id": "R1", "text": "Відкрити заклад у Дубліні", "priority": "MUST", "source": "USER_STATED",
+         "source_quote": "відкрити заклад громадського харчування в Дубліні", "criteria": []},
+        {"id": "R2", "text": "Бюджет до 500 €", "priority": "MUST", "source": "USER_STATED",
+         "source_quote": "бюджетом до 500 євро",
+         "criteria": [{"metric": "budget_euros", "comparator": "<=", "value": 500, "unit": "euros"}]}],
+    "nodes": [
+        {"node_id": "n-1", "statement": "Відкрити точку харчування", "source": "USER_STATED",
+         "source_quote": "відкрити заклад громадського харчування", "serves": ["R1"], "q": 0.6},
+        {"node_id": "n-2", "statement": "Бюджет не перевищує 500 євро", "source": "USER_STATED",
+         "source_quote": "бюджетом до 500 євро", "serves": ["R2"], "q": 0.9,
+         "quantities": [{"metric": "budget_euros", "comparator": "<=", "value": 500, "unit": "euros"}]}]},
+    hypothesis=HYP_B)
+expect("вузол, що лише повторює обмеження користувача, позначено", sp.mark_constraints(bg, breq) == ["n-2"])
+mixed = {**bg, "n-3": {**bg["n-2"], "node_id": "n-3", "statement": "Відкрити точку за 500 €", "serves": ["R1", "R2"]}}
+expect("вузол зі значенням бюджету, що служить і меті R1, — спосіб, а не обмеження",
+       sp.mark_constraints(mixed, breq) == ["n-2"])
+pb = sp.attack_prompt(HYP_B, breq, bg["n-1"])
+expect("запит атаки: обмеження не змінювати, числа під умови мутації, періоди сум, питання користувачу",
+       "R2: budget_euros <= 500 euros" in pb and "НЕ змінюй" in pb and "вживаного, а не нового" in pb
+       and "разово, на місяць або на рік" in pb and "questions_for_user" in pb)
+pa = sp.attack_prompt(HYP_B, breq, bg["n-1"], answers=[("Скільки годин на тиждень?", "20")])
+expect("відповіді користувача потрапляють у запит як факти про нього",
+       "Відповідь: 20" in pa and "факти про світ" in pa)
+att_b = sp.parse_attack(json.dumps({
+    "analysis": "Старт: 1000 + 1500 = 2500 євро.", "p_attack": 0.95,
+    "questions_for_user": ["Чи маєте доступ до кухні?", "Яке обладнання вже є?", "третє зайве"],
+    "mutation": {"action": "REVISE", "quantities": [{"metric": "budget_euros", "comparator": "<=", "value": 3000,
+                                                     "unit": "euros"}],
+                 "add_conditions": ["вживане обладнання"]}}, ensure_ascii=False), bg["n-2"])
+expect("питання Red Team розібрано, не більше 2", att_b["questions"] == ["Чи маєте доступ до кухні?", "Яке обладнання вже є?"])
+br = sp.run_sieve(bg, {"n-2": att_b}, "2026-11-28T03:00:00Z", requirements=breq)
+q0 = br.questions[0] if br.questions else {}
+expect("мутація 500 → 3000 € не застосована, а стала питанням до користувача",
+       br.applied == [] and "n-2" in br.blocked and q0.get("kind") == "RELAX_CONSTRAINT"
+       and "500" in q0.get("text", "") and "3000" in q0.get("text", "") and "вживане обладнання" in q0["text"], str(br.questions))
+ok_run = sp.run_sieve(bg, {"n-2": att_b}, "2026-11-28T03:00:00Z", requirements=breq, allow_relax={q0["id"]})
+expect("після «так» мутацію застосовано", ok_run.applied == ["n-2"] and not ok_run.questions and ok_run.relaxed == ["n-2"])
+att_5k = copy.deepcopy(att_b); att_5k["mutation"]["quantities"][0]["value"] = 5000.0
+r5 = sp.run_sieve(bg, {"n-2": att_5k}, "2026-11-28T03:00:00Z", requirements=breq, allow_relax={q0["id"]})
+expect("згода на 3000 € не діє для іншої пропозиції (5000 €) — нове питання",
+       r5.applied == [] and r5.questions and "5000" in r5.questions[0]["text"])
+fres = fid.fidelity(sp.confirm(breq, []), bg, ok_run.graph_n, ok_run.ledger)
+consent = sp.consent_from_answers(ok_run, fres.concessions)
+fres2 = fid.fidelity(sp.confirm(breq, []), bg, ok_run.graph_n, ok_run.ledger, approved=consent)
+expect("відповідь «так» = згода на поступки цієї мутації: FAIL → PASS_WITH_CONSENT",
+       fres.gate["result"] == "FAIL" and consent and fres2.gate["result"] == "PASS_WITH_CONSENT",
+       f"{fres.gate['result']} → {fres2.gate['result']}")
+expect("без «так» згоди немає", not sp.consent_from_answers(ok_run, fres.concessions, set()))
+small = sp.parse_attack('{"analysis": "x", "p_attack": 0.5, "mutation": {"action": "REVISE", "quantities": '
+                        '[{"metric": "budget_euros", "comparator": "<=", "value": 450, "unit": "euros"}]}}', bg["n-2"])
+expect("мутація в межах обмеження (500 → 450 €) застосовується без питань",
+       sp.run_sieve(bg, {"n-2": small}, "2026-11-28T03:00:00Z", requirements=breq).applied == ["n-2"])
+both = {"n-1": sp.parse_attack('{"analysis": "x", "p_attack": 0.8, "questions_for_user": ["Чи є досвід?"]}', bg["n-1"]),
+        "n-2": att_b}
+picked = sp.pick_questions(bg, both, breq, sp.run_sieve(bg, both, "2026-11-28T03:00:00Z", requirements=breq), limit=3)
+expect("відбір питань: спершу зміна обмеження, далі особисті за впливом на P, не більше 3",
+       [q["kind"] for q in picked] == ["RELAX_CONSTRAINT", "PERSONAL_FACT", "PERSONAL_FACT"]
+       and picked[1]["impact"] >= picked[2]["impact"] and picked[1]["node_id"] == "n-2", str(picked))
+expect("id питання стабільний", sp.question_id("n-1", "x") == sp.question_id("n-1", "x"))
 
 print(f"\nПідсумок: {'усе пройдено' if not FAILS else 'ПРОВАЛИ: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)
