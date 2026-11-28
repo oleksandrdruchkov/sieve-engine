@@ -221,5 +221,41 @@ try:
 except ValueError as e:
     expect("текст помилки підказує сформулювати мету", "сформулюйте, чого хочете досягти" in str(e), str(e))
 
+print("\nP11. Походження тверджень і звіт атаки")
+rq2, nd2, _ = normalize_graph({
+    "requirements": [{"id": "R1", "text": "B2 за 3 міс", "priority": "MUST", "source": "USER_STATED",
+                      "source_quote": "до рівня B2 за 3 місяці",
+                      "criteria": [{"metric": "duration", "comparator": "<=", "value": 3, "unit": "months"}]}],
+    "nodes": [{"node_id": "n-1", "statement": "30 хвилин на день", "source": "USER_STATED",
+               "source_quote": "по 30 хвилин на день",
+               "quantities": [{"metric": "study_time", "comparator": ">=", "value": 30, "unit": "min/day"}],
+               "serves": ["R1"], "q": 0.7},
+              {"node_id": "n-2", "statement": "Записатися на інтенсивний курс", "source": "USER_STATED",
+               "serves": ["R1"], "q": 0.6},
+              {"node_id": "n-3", "statement": "Без поля source", "serves": ["R1"], "q": 0.5}]})
+expect("твердження з цитатою — USER_STATED; без цитати чи без source — INFERRED",
+       [nd2[k]["source"] for k in ("n-1", "n-2", "n-3")] == ["USER_STATED", "INFERRED", "INFERRED"]
+       and nd2["n-1"]["source_quote"] == "по 30 хвилин на день" and "source_quote" not in nd2["n-2"])
+expect("source не змінює node_hash (поза змістом вузла)",
+       nd2["n-2"]["node_hash"] == fid.node_hash({k: v for k, v in nd2["n-2"].items() if k != "source"}))
+expect("вузли з source валідні за схемою Node", all(not check(n, ref("Node")) for n in nd2.values()),
+       "; ".join(e for n in nd2.values() for e in check(n, ref("Node"))))
+expect("схема Node: USER_STATED без цитати відхиляється",
+       bool(check({k: v for k, v in nd2["n-1"].items() if k != "source_quote"}, ref("Node"))))
+pr2 = sp.attack_prompt("Хочу B2 за 3 місяці", rq2, nd2["n-2"])
+expect("запит атаки каже, що твердження виведене моделлю", "виведено моделлю" in pr2)
+expect("запит атаки забороняє тривіальні припущення", "3 місяці ≈ 90 днів" in sp.attack_prompt("x", rq2, nd2["n-1"]))
+att = sp.parse_attack('{"analysis": "30 × 90 = 3 000 хвилин замало.", "assumptions": ["~400 годин на A2→B2"], '
+                      '"p_attack": 0.8, "mutation": {"action": "REVISE", "quantities": '
+                      '[{"metric": "study_time", "comparator": ">=", "value": 120, "unit": "min/day"}]}}', nd2["n-1"])
+run2 = sp.run_sieve(nd2, {"n-1": att}, "2026-11-28T01:00:00Z")
+rep = sp.attack_report(nd2["n-1"], att, run2)
+expect("звіт містить походження, P атаки, аналіз, помилку арифметики, припущення і застосовану мутацію",
+       all(x in rep for x in ("з тексту гіпотези", "80%", "## Аналіз", "«30 × 90 = 3 000» — насправді 2 700",
+                              "~400 годин", "Застосовано: study_time >=: 30 → 120 min/day")), rep)
+rep2 = sp.attack_report(nd2["n-2"], sp.parse_attack('{"analysis": "x", "mutation": null}', nd2["n-2"]), run2)
+expect("звіт для виведеного твердження без мутації", "виведено моделлю" in rep2 and "Немає." in rep2)
+expect("describe_mutation для DROP", sp.describe_mutation(nd2["n-1"], None) == "вузол відкинуто")
+
 print(f"\nПідсумок: {'усе пройдено' if not FAILS else 'ПРОВАЛИ: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)

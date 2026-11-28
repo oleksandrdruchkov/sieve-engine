@@ -9,6 +9,7 @@
     classify_prompt(text) / parse_classification(raw) : план чи питання / твердження про факт
     apply_mutation(node, m)  -> вузол | None (вузол відкинуто) | той самий вузол (змін немає)
     run_sieve(...)           -> SieveRun: graph_N, Ledger мутацій, P(успіх) до/після (L9), FidelityResult
+    describe_mutation / attack_report : текст мутації і повний звіт атаки (для екрана і файлу)
 """
 import copy
 import json
@@ -115,8 +116,13 @@ def normalize_graph(data: dict):
         except (TypeError, ValueError):
             q = 0.5
         serves = [s for s in (n.get("serves") or []) if s in req_ids]
+        nsrc = str(n.get("source", "INFERRED")).upper()
+        nquote = str(n.get("source_quote", "") or "").strip()
+        if nsrc != "USER_STATED" or not nquote:
+            nsrc = "INFERRED"  # засіб, якого немає дослівно в тексті, — домисел моделі
         node = {
             "node_id": nid,
+            "source": nsrc,
             "kind": "CLAIM",
             "statement": str(n["statement"]).strip(),
             "quantities": normalize_quantities(n.get("quantities"), warnings, nid),
@@ -126,7 +132,9 @@ def normalize_graph(data: dict):
             "conditions": n.get("conditions") or [],
             "requires": n.get("requires") or [],
         }
-        node["node_hash"] = fid.node_hash(node)
+        if nsrc == "USER_STATED":
+            node["source_quote"] = nquote
+        node["node_hash"] = fid.node_hash(node)   # source не входить у хеш (див. fid.node_content)
         nodes[nid] = node
 
     if not reqs:
@@ -148,6 +156,8 @@ def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = 
         + (f" (критерії: {'; '.join(_fmt_q(c) for c in r['criteria'])})" if r.get("criteria") else "")
         for r in requirements)
     qs = "; ".join(_fmt_q(q) for q in node.get("quantities", [])) or "немає"
+    origin = ("прямо з тексту гіпотези" if node.get("source") == "USER_STATED"
+              else "виведено моделлю, у тексті дослівно немає — перевір, чи план справді це передбачає")
     serves = ", ".join(node.get("serves", [])) or "жодній"
     metrics = "; ".join(f'"{q["metric"]}" {q["comparator"]} ({q["unit"] or "без одиниць"})'
                         for q in node.get("quantities", [])) or "немає (лише умови або DROP)"
@@ -163,12 +173,15 @@ def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = 
 Твердження {node['node_id']}: "{node['statement']}"
 Кількісні параметри: {qs}
 Обслуговує вимоги: {serves}
+Походження твердження: {origin}
 
 Правила:
 1. Пиши українською.
 2. Спирайся лише на числа з гіпотези і вимог. Не вигадуй досліджень, статистики чи джерел.
    Будь-яку власну оцінку, зокрема загальноприйняті наближення й норми, познач як припущення
    і поясни, як її перевірити (прилад або спосіб має справді вимірювати саме цю величину).
+   Не записуй у припущення тривіальне: округлення, перетворення одиниць, календарні факти
+   («3 місяці ≈ 90 днів») — лише те, від чого залежить висновок.
 3. Кожен розрахунок пиши окремим виразом лише з чисел: «77 000 ÷ 30 = 2 567»
    (знаки × ÷ + −, без одиниць усередині виразу). Перевір кожен вираз перед відповіддю:
    застосунок перерахує їх і позначить помилки.
@@ -372,3 +385,48 @@ def parse_classification(raw: str) -> dict:
     return {"kind": kind, "reason": str(data.get("reason", "")).strip(),
             "reformulation": str(data.get("reformulation", "")).strip() if kind != "PLAN" else "",
             "unclassified": False}
+
+
+# ==================== Звіт атаки ====================
+def describe_mutation(old: dict, new) -> str:
+    """Що змінила застосована мутація (new=None — вузол відкинуто)."""
+    if new is None:
+        return "вузол відкинуто"
+    before = {(q["metric"], q["comparator"], q["unit"]): q["value"] for q in old["quantities"]}
+    parts = [f"{q['metric']} {q['comparator']}: {before[(q['metric'], q['comparator'], q['unit'])]:g} → "
+             f"{q['value']:g} {q['unit']}".rstrip()
+             for q in new["quantities"] if before.get((q["metric"], q["comparator"], q["unit"])) != q["value"]]
+    parts += [f"нова умова: {x}" for x in sorted(set(new["conditions"]) - set(old.get("conditions", [])))]
+    parts += [f"без обсягу: {x}" for x in sorted(set(old.get("scope", [])) - set(new["scope"]))]
+    return "; ".join(parts)
+
+
+def _fmt_num(v: float) -> str:
+    return f"{v:,.2f}".rstrip("0").rstrip(".").replace(",", " ").replace(".", ",")
+
+
+def attack_report(node: dict, attack: dict, run) -> str:
+    """Markdown-звіт атаки на вузол: те саме, що на екрані, для завантаження."""
+    nid = node["node_id"]
+    origin = "з тексту гіпотези" if node.get("source") == "USER_STATED" else "виведено моделлю (у тексті немає)"
+    L = [f"# Атака на {nid}", "", f"**Твердження:** {node['statement']}", f"**Походження:** {origin}"]
+    if node.get("quantities"):
+        L.append("**Параметри:** " + "; ".join(_fmt_q(q) for q in node["quantities"]))
+    if attack.get("p_attack") is not None:
+        L.append(f"**Оцінка LLM, що твердження хибне (T4):** {attack['p_attack'] * 100:.0f}%")
+    L += ["", "## Аналіз", "", attack.get("analysis") or "—"]
+    if attack.get("arithmetic_errors"):
+        L += ["", "## Помилки в розрахунках (перевірено застосунком)", ""]
+        L += [f"- «{e['expression']}» — насправді {_fmt_num(e['actual'])}" for e in attack["arithmetic_errors"]]
+    if attack.get("assumptions"):
+        L += ["", "## Припущення (перевірити)", ""] + [f"- {x}" for x in attack["assumptions"]]
+    L += ["", "## Мутація", ""]
+    if nid in run.applied:
+        L.append("Застосовано: " + describe_mutation(node, run.graph_n.get(nid)))
+    elif attack.get("mutation"):
+        L.append("Запропоновано, але нічого не змінює у вузлі — не застосовано.")
+    else:
+        L.append("Немає.")
+    if attack.get("warnings"):
+        L += ["", "## Попередження", ""] + [f"- {w}" for w in attack["warnings"]]
+    return "\n".join(L) + "\n"

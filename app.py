@@ -7,8 +7,8 @@ import streamlit as st
 from groq import Groq
 
 import truth_seeker_fidelity as fid
-from sieve_pipeline import (attack_prompt, classify_prompt, confirm, extract_json, normalize_graph, parse_attack,
-                            parse_classification, run_sieve)
+from sieve_pipeline import (attack_prompt, attack_report, classify_prompt, confirm, describe_mutation, extract_json,
+                            normalize_graph, parse_attack, parse_classification, run_sieve)
 
 st.set_page_config(page_title="Sieve Engine: Workbench", page_icon="⚖️", layout="wide")
 st.title("⚖️ Sieve Engine: Інтерактивний Аудит Гіпотез")
@@ -167,6 +167,10 @@ if btn_run_analysis:
    - "quantities": список тієї ж форми, що й criteria
    - "serves": список id вимог, які цей вузол обслуговує
    - "q": апріорна довіра, число від 0.1 до 1.0
+   - "source": "USER_STATED", якщо твердження прямо є в тексті, інакше "INFERRED"
+   - "source_quote": для USER_STATED — дослівний фрагмент гіпотези
+Твердження беруться ЛИШЕ з тексту. Не додавай засобів, яких людина не називала (курси, сервіси,
+інструменти). Якщо без неявного кроку план не має сенсу, додай його як "INFERRED".
 Поля "text" і "statement" пиши тією самою мовою, що й гіпотеза.
 Якщо твердження має строк (тижні, місяці), винеси його окремою величиною, напр. {"metric": "duration",
 "comparator": "<=", "value": 1, "unit": "months"} — тоді Red Team зможе запропонувати довший строк.
@@ -326,12 +330,15 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
         if bad_math:
             st.error(f"🧮 У відповідях Red Team знайдено помилок у розрахунках: {bad_math}. "
                      "Перевірте мутації на позначених вкладках, перш ніж погоджувати поступки.")
-        tabs = st.tabs([f"{nid}{' ✎' if nid in run.applied else ''}"
+        tabs = st.tabs([f"{nid}{' 🔎' if state['graph_0'][nid].get('source') != 'USER_STATED' else ''}"
+                        f"{' ✎' if nid in run.applied else ''}"
                         f"{' 🧮' if state['attacks'][nid].get('arithmetic_errors') else ''}" for nid in ids])
         for idx, (tab, nid) in enumerate(zip(tabs, ids)):
             a, node = state["attacks"][nid], state["graph_0"][nid]
             with tab:
                 st.markdown(f"**Твердження:** {node['statement']}")
+                if node.get("source") != "USER_STATED":
+                    st.caption("🔎 Виведено моделлю: у вашому тексті цього немає. Перевірте, чи план справді це передбачає.")
                 if a.get("p_attack") is not None:
                     st.caption(f"Оцінка LLM, що твердження хибне: {a['p_attack'] * 100:.0f}%")
                 st.info(a["analysis"] or "—")
@@ -342,26 +349,14 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
                     st.markdown("**Припущення (перевірити):**")
                     for x in a["assumptions"]:
                         st.markdown(f"- {x}")
-                m = a.get("mutation")
                 if nid in run.applied:
-                    new = run.graph_n.get(nid)
-                    if new is None:
-                        st.warning("Мутація: вузол відкинуто.")
-                    else:
-                        old_q = {(q["metric"], q["comparator"], q["unit"]): q["value"] for q in node["quantities"]}
-                        diffs = [f"{q['metric']} {q['comparator']}: {old_q[(q['metric'], q['comparator'], q['unit'])]:g} → {q['value']:g} {q['unit']}"
-                                 for q in new["quantities"] if old_q.get((q["metric"], q["comparator"], q["unit"])) != q["value"]]
-                        added = sorted(set(new["conditions"]) - set(node.get("conditions", [])))
-                        removed = sorted(set(node.get("scope", [])) - set(new["scope"]))
-                        st.warning("Мутація: " + "; ".join(diffs + [f"нова умова: {x}" for x in added]
-                                                         + [f"без обсягу: {x}" for x in removed]))
-                elif m:
+                    st.warning("Мутація: " + describe_mutation(node, run.graph_n.get(nid)))
+                elif a.get("mutation"):
                     st.caption("Запропонована мутація нічого не змінює у вузлі — не застосовано.")
                 for w in a.get("warnings", []):
                     st.caption(f"⚠️ {w}")
-                st.download_button("📥 Завантажити", key=f"dl_{idx}", file_name=f"redteam_{nid}.md",
-                                   data=f"{node['statement']}\n\n{a['analysis']}\n\nПрипущення:\n"
-                                        + "\n".join(f"- {x}" for x in a.get("assumptions", [])))
+                st.download_button("📥 Завантажити звіт атаки", key=f"dl_{idx}", file_name=f"redteam_{nid}.md",
+                                   data=attack_report(node, a, run))
 
     with st.expander("Звіт сита і Ledger мутацій"):
         st.code(fid.render_tradeoffs(res, reqs))
