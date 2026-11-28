@@ -564,5 +564,39 @@ _, _, w17 = normalize_graph({"requirements": [{"id": "R3", "text": "без ст�
                              "nodes": [{"node_id": "n-1", "statement": "x", "serves": ["R3"]}]})
 expect("критерій у «level» позначено як невимірюваний", any("неможливо виміряти" in w for w in w17), str(w17))
 
+print("\nP18. Мутація перешкоди (n-3: знайомі не беруть участі) і текст попереджень")
+testers = {"node_id": "n-3", "source": "USER_STATED", "kind": "CLAIM",
+           "statement": "Мої знайомі не наважуються на випробування",
+           "quantities": [{"metric": "tester_participation", "comparator": "==", "value": 0.0, "unit": "people"}],
+           "serves": ["R2"], "q": 0.5, "scope": [], "conditions": [], "requires": []}
+testers["node_hash"] = fid.node_hash(testers)
+pr18 = sp.attack_prompt("x", [{"id": "R2", "priority": "MUST", "text": "відгук", "criteria": []}], testers)
+expect("запит: для правдивої перешкоди mutation null; в analysis — лише те, що є у facts/assumptions",
+       "Для OBSTACLE + TRUE став \"mutation\": null" in pr18 and "В \"analysis\" не вводь тверджень про світ" in pr18)
+
+mut18 = {"action": "REVISE", "choice": True,
+         "quantities": [{"metric": "tester_participation", "comparator": ">=", "value": 5, "unit": "people"}]}
+obst = sp.parse_attack(json.dumps({"analysis": "x", "node_role": "OBSTACLE", "claim_holds": "TRUE",
+                                   "p_attack": 0.75, "mutation": mut18}), testers, ["R2"])
+expect("правдиву перешкоду мутація не змінює, попередження пояснює чому",
+       obst["mutation"] is None and any("перешкоду не можна змінити" in w for w in obst["warnings"]), str(obst))
+expect("старого попередження без числа більше немає", not any(">= people" in w for w in obst["warnings"]))
+
+prem = sp.parse_attack(json.dumps({"analysis": "x", "node_role": "PREMISE", "claim_holds": "FALSE",
+                                   "p_attack": 0.75, "mutation": mut18}), testers, ["R2"])
+expect("для опори інший знак порівняння пропущено з числом і поясненням",
+       prem["mutation"]["quantities"] == []
+       and any("«tester_participation >= 5 people»" in w and "«tester_participation == 0 people»" in w
+               and "знак порівняння" in w for w in prem["warnings"]), str(prem["warnings"]))
+nometric = sp.parse_attack(json.dumps({"analysis": "x", "p_attack": 0.5, "mutation": {
+    "action": "REVISE", "quantities": [{"metric": "budget_eur", "comparator": "<=", "value": 300, "unit": "EUR"}]}}),
+    testers, ["R2"])
+expect("невідома метрика — попередження з числом",
+       any("«budget_eur <= 300 eur»" in w and "такої метрики у вузлі немає" in w for w in nometric["warnings"]),
+       str(nometric["warnings"]))
+fls = sp.parse_attack(json.dumps({"analysis": "x", "node_role": "OBSTACLE", "claim_holds": "FALSE",
+                                  "p_attack": 0.2, "mutation": {"action": "DROP"}}), testers, ["R2"])
+expect("хибну перешкоду можна прибрати мутацією", fls["mutation"] == {"action": "DROP"})
+
 print(f"\nПідсумок: {'усе пройдено' if not FAILS else 'ПРОВАЛИ: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)
