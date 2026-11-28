@@ -55,6 +55,10 @@ UNITS = {"мс": "ms", "мілісекунд": "ms", "с": "s", "сек": "s", "
          "дні": "days", "дн": "days", "%": "percent", "відсотків": "percent"}
 
 
+# Одиниці суб'єктивних величин без шкали: критерій із ними неможливо перевірити
+SUBJECTIVE_UNITS = {"level", "levels", "рівень", "score", "бал", "бали", "points"}
+
+
 def normalize_quantities(items, warnings, where):
     out = []
     for q in items or []:
@@ -121,6 +125,11 @@ def normalize_graph(data: dict, hypothesis=None):
             item["source_quote"] = quote
         reqs.append(item)
     req_ids = {r["id"] for r in reqs}
+    for r in reqs:
+        for c in r["criteria"]:
+            if c["unit"] in SUBJECTIVE_UNITS:
+                warnings.append(f"{r['id']}: критерій «{_fmt_q(c)}» неможливо виміряти — переформулюйте через "
+                                "подію, яку можна спостерегти (напр. «≥ 2 з 5 опитаних погоджуються на пілот»)")
 
     nodes = {}
     for i, n in enumerate(data.get("nodes") or [], 1):
@@ -255,22 +264,40 @@ def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = 
    документи), не вгадуй — постав нейтральне питання в "questions_for_user" (до 2), напр.
    «Скільки годин на тиждень ви реально маєте?», а не «Ви ж маєте 10 годин?».
 9. Що користувач каже про власне життя (родина, де живе, що має, що вміє), приймай як факт.
-   p_attack — ризик, що ПЛАН через це не спрацює, а не що людина сказала неправду.
+   p_attack — ризик, що ПЛАН через цей вузол не спрацює, а не що людина сказала неправду.
 10. Якщо твердження не впливає на жодну вимогу, не атакуй його: "relevance": "NONE", p_attack null,
     mutation null, і одним реченням поясни чому. Неважливе — не те саме, що хибне.
 11. Кожен ризик має спиратися на гіпотезу, вимоги або відповіді користувача. Ризик, якого там немає
     («розпорошення уваги», «зайві поїздки»), — це припущення: пиши його в "assumptions", а не як факт.
     Не пиши «гарантовано», «неможливо», «єдиний варіант», якщо це не випливає з розрахунку.
 12. Обирати за користувача стратегію чи покладатися на ресурси, час або згоду інших людей (родини,
-    партнерів) — не твоя роль. Альтернативи опиши в "analysis". Якщо мутація все ж звужує план до
+    партнерів) — не твоя роль. Інші способи досягти мети запиши в "alternatives" (до 2), щоб користувач
+    сам вирішив. Якщо мутація все ж звужує план до
     одного варіанту або спирається на чужі ресурси, постав у ній "choice": true (у сумніві — true):
     застосунок спитає користувача, а не застосує її сам.
+13. Атакуй саме це твердження: чи воно правдиве і що це означає для плану. Визнач:
+    - "node_role": "PREMISE", якщо плану потрібно, щоб твердження було правдою («у мене є кухня»);
+      "OBSTACLE", якщо твердження описує перешкоду і, будучи правдою, шкодить плану («бухгалтери бояться»);
+    - "claim_holds": "TRUE" / "FALSE" / "UNCLEAR" — що показав твій аналіз про саме твердження.
+    p_attack має з цим узгоджуватися: PREMISE + TRUE або OBSTACLE + FALSE → низький ризик;
+    PREMISE + FALSE або OBSTACLE + TRUE → високий. Застосунок перевіряє цю узгодженість.
+14. Кожне твердження про світ, на якому стоїть висновок (закон, обов'язок, ціна, практика ринку),
+    запиши в "facts" з "basis": звідки воно — "гіпотеза", id вимоги, "відповідь користувача" або
+    назва нормативного акта зі статтею. Без basis це не факт: застосунок перенесе його в припущення.
+15. Якщо вада не в твердженні, а в самій вимозі (недосяжна, як «страх == 0», або її неможливо
+    виміряти), не підміняй атаку: запиши це в "requirement_issue" з id вимоги і поясненням,
+    як її сформулювати через подію, яку можна спостерегти («≥ 2 з 5 опитаних погоджуються на пілот»).
 {('Фокус атаки: ' + focus.strip()) if focus.strip() else ''}
 
 Поверни лише JSON-об'єкт:
 {{"analysis": "2-3 абзаци: вада і яку вимогу вона зачіпає",
+  "node_role": "PREMISE" або "OBSTACLE",
+  "claim_holds": "TRUE", "FALSE" або "UNCLEAR",
+  "facts": [{{"text": "твердження про світ", "basis": "звідки воно"}}],
   "assumptions": ["припущення 1 — як перевірити", "..."],
-  "p_attack": число 0..1 — ймовірність, що твердження в нинішньому вигляді хибне,
+  "p_attack": число 0..1 — ризик, що план через цей вузол не спрацює,
+  "requirement_issue": null або {{"requirement_id": "R3", "issue": "що не так з вимогою і як її переформулювати"}},
+  "alternatives": ["інший спосіб досягти мети в рамках обмежень"] або [],
   "relevance": "DIRECT" (впливає на вимоги) або "NONE" (не впливає ні на що),
   "questions_for_user": ["нейтральне питання про обставину користувача"] або [],
   "mutation": null або {{"action": "REVISE" або "DROP",
@@ -310,15 +337,65 @@ def check_arithmetic(text: str, rel_tol: float = 0.05) -> list:
     return errors
 
 
-def parse_attack(raw: str, node: dict) -> dict:
-    """Відповідь Red Team -> {analysis, assumptions, p_attack, mutation, warnings}. Не кидає винятків."""
+ROLES = ("PREMISE", "OBSTACLE")
+HOLDS = ("TRUE", "FALSE", "UNCLEAR")
+ROLE_UA = {"PREMISE": "опора плану", "OBSTACLE": "перешкода"}
+HOLDS_UA = {"TRUE": "правдиве", "FALSE": "хибне", "UNCLEAR": "неясно"}
+
+
+def stance_conflict(role, holds, p) -> str:
+    """Порожньо, якщо p_attack узгоджується з тим, що аналіз каже про твердження; інакше — пояснення.
+    Високий ризик очікуємо, коли опора хибна або перешкода правдива; зона 0.4–0.6 не вважається суперечністю."""
+    if p is None or role not in ROLES or holds not in ("TRUE", "FALSE"):
+        return ""
+    high = (role == "PREMISE") == (holds == "FALSE")
+    if (high and p < 0.4) or (not high and p > 0.6):
+        return (f"оцінка суперечить аналізу: твердження — {ROLE_UA[role]}, за аналізом {HOLDS_UA[holds]}, "
+                f"тож ризик для плану мав би бути {'високим' if high else 'низьким'}, а модель дала {p * 100:.0f}%")
+    return ""
+
+
+def _facts(raw_facts, assumptions: list, warnings: list) -> list:
+    """Факти з basis лишаються фактами; без basis — переносяться в припущення."""
+    out, moved = [], 0
+    for f in raw_facts if isinstance(raw_facts, list) else []:
+        text = str(f.get("text", "") if isinstance(f, dict) else f).strip()
+        basis = str(f.get("basis", "") if isinstance(f, dict) else "").strip()
+        if not text:
+            continue
+        if basis:
+            out.append({"text": text, "basis": basis})
+        else:
+            assumptions.append(f"{text} — джерела немає, перевірити")
+            moved += 1
+    if moved:
+        warnings.append(f"тверджень про світ без джерела перенесено в припущення: {moved}")
+    return out
+
+
+def _requirement_issue(raw, requirement_ids, warnings):
+    if not isinstance(raw, dict):
+        return None
+    rid, issue = str(raw.get("requirement_id", "")).strip(), str(raw.get("issue", "")).strip()
+    if not issue:
+        return None
+    if requirement_ids is not None and rid not in set(requirement_ids):
+        warnings.append(f"зауваження до вимоги «{rid}», якої немає в плані — пропущено")
+        return None
+    return {"requirement_id": rid, "issue": issue}
+
+
+def parse_attack(raw: str, node: dict, requirement_ids=None) -> dict:
+    """Відповідь Red Team -> {analysis, assumptions, p_attack, mutation, warnings, ...}. Не кидає винятків.
+    requirement_ids: id вимог плану — щоб відкинути зауваження до неіснуючої вимоги."""
     warnings = []
     try:
         data = extract_json(raw)
     except Exception:
         text = re.sub(r"<think>[\s\S]*?</think>", "", raw or "").strip()
         return {"analysis": text, "assumptions": [], "p_attack": None, "mutation": None, "questions": [],
-                "relevance": "DIRECT",
+                "relevance": "DIRECT", "node_role": None, "claim_holds": None, "stance_conflict": "",
+                "facts": [], "requirement_issue": None, "alternatives": [],
                 "warnings": ["відповідь не JSON — показано як текст, мутації немає"],
                 "arithmetic_errors": check_arithmetic(text)}
     try:
@@ -352,11 +429,25 @@ def parse_attack(raw: str, node: dict) -> dict:
                      "remove_scope": [str(x).strip() for x in mut.get("remove_scope") or [] if str(x).strip()]}
     analysis = str(data.get("analysis", "")).strip()
     assumptions = [str(x).strip() for x in data.get("assumptions") or [] if str(x).strip()]
+    facts = _facts(data.get("facts"), assumptions, warnings)
     qs_raw = data.get("questions_for_user") or []
     questions = [str(x).strip() for x in (qs_raw if isinstance(qs_raw, list) else []) if str(x).strip()][:2]
+    alt_raw = data.get("alternatives") or []
+    alternatives = [str(x).strip() for x in (alt_raw if isinstance(alt_raw, list) else []) if str(x).strip()][:2]
+    role = str(data.get("node_role", "")).strip().upper()
+    role = role if role in ROLES else None
+    holds = str(data.get("claim_holds", "")).strip().upper()
+    holds = holds if holds in HOLDS else None
+    conflict = stance_conflict(role, holds, p)
+    if conflict:
+        warnings.append(conflict)
     return {"analysis": analysis, "assumptions": assumptions, "p_attack": p, "mutation": clean,
             "questions": questions, "relevance": relevance,
-            "warnings": warnings, "arithmetic_errors": check_arithmetic("\n".join([analysis] + assumptions))}
+            "node_role": role, "claim_holds": holds, "stance_conflict": conflict, "facts": facts,
+            "requirement_issue": _requirement_issue(data.get("requirement_issue"), requirement_ids, warnings),
+            "alternatives": alternatives,
+            "warnings": warnings,
+            "arithmetic_errors": check_arithmetic("\n".join([analysis] + assumptions + [f["text"] for f in facts]))}
 
 
 def apply_mutation(node: dict, mutation):
@@ -484,7 +575,7 @@ def run_sieve(graph_0: dict, attacks: dict, now: str, reattacks=None, requiremen
     """attacks: {node_id: parse_attack(...)}.
     reattacks: {node_id: parse_attack(...)} — атака на ВЖЕ ЗМІНЕНИЙ вузол. Лише вона може змінити ризик
     вузла після мутації. Без неї атака лишається відкритою з тим самим p_attack (мутацію ніхто не перевірив).
-    Мутація з помилкою в розрахунках Red Team не застосовується.
+    Мутація з помилкою в розрахунках Red Team або з оцінкою, що суперечить аналізу, не застосовується.
     Мутація, що порушує обмеження користувача (USER_STATED-критерій), застосовується лише якщо id саме
     цього питання (вузол + текст із новим значенням) є в allow_relax; інакше вона стає питанням у
     SieveRun.questions. Згода на 3000 € не поширюється на іншу пропозицію, напр. 5000 €."""
@@ -502,6 +593,9 @@ def run_sieve(graph_0: dict, attacks: dict, now: str, reattacks=None, requiremen
         atk = attacks[nid]
         if atk.get("mutation") and atk.get("arithmetic_errors"):
             blocked[nid] = "у розрахунках атаки є помилки"
+            continue
+        if atk.get("mutation") and atk.get("stance_conflict"):
+            blocked[nid] = "оцінка ризику суперечить аналізу атаки"
             continue
         new = apply_mutation(old, atk.get("mutation"))
         if new is old:
@@ -702,13 +796,26 @@ def attack_report(node: dict, attack: dict, run) -> str:
     if attack.get("relevance") == "NONE":
         L.append("**Red Team:** на вимоги плану не впливає — не атаковано, у P(успіх) не враховано")
     elif attack.get("p_attack") is not None:
-        L.append(f"**Оцінка LLM, що твердження хибне (T4):** {attack['p_attack'] * 100:.0f}%")
+        L.append(f"**Ризик для плану через цей вузол (оцінка LLM, T4):** {attack['p_attack'] * 100:.0f}%")
+    if attack.get("node_role") or attack.get("claim_holds"):
+        L.append(f"**Роль вузла:** {ROLE_UA.get(attack.get('node_role'), 'не вказано')}; "
+                 f"**твердження за аналізом:** {HOLDS_UA.get(attack.get('claim_holds'), 'не вказано')}")
+    if attack.get("stance_conflict"):
+        L.append(f"**⚠️ Неузгоджено:** {attack['stance_conflict']}")
     L += ["", "## Аналіз", "", attack.get("analysis") or "—"]
     if attack.get("arithmetic_errors"):
         L += ["", "## Помилки в розрахунках (перевірено застосунком)", ""]
         L += [f"- «{e['expression']}» — насправді {_fmt_num(e['actual'])}" for e in attack["arithmetic_errors"]]
+    if attack.get("facts"):
+        L += ["", "## Факти, на які спирається аналіз (джерело вказала модель, застосунок не перевіряв)", ""]
+        L += [f"- {f['text']} — _{f['basis']}_" for f in attack["facts"]]
     if attack.get("assumptions"):
         L += ["", "## Припущення (перевірити)", ""] + [f"- {x}" for x in attack["assumptions"]]
+    if attack.get("requirement_issue"):
+        ri = attack["requirement_issue"]
+        L += ["", f"## Зауваження до вимоги {ri['requirement_id']}", "", ri["issue"]]
+    if attack.get("alternatives"):
+        L += ["", "## Інші способи (рішення за вами)", ""] + [f"- {x}" for x in attack["alternatives"]]
     if attack.get("answers"):
         L += ["", "## Відповіді користувача (висновок спирається на його слова)", ""]
         L += [f"- {q} — {ans}" for q, ans in attack["answers"]]

@@ -11,7 +11,8 @@ import truth_seeker_fidelity as fid
 from sieve_pipeline import (apply_mutation, attack_order, attack_prompt, consent_from_answers,
                             context_nodes, mark_constraints, pick_questions, attack_report, classify_prompt, condition_conflicts, confirm,
                             conflicts_prompt, describe_mutation, extract_json, judge_verdicts_from, normalize_graph,
-                            parse_attack, parse_classification, parse_conflicts, requirement_conflicts, run_sieve)
+                            parse_attack, parse_classification, parse_conflicts, requirement_conflicts, run_sieve,
+                            HOLDS_UA, ROLE_UA)
 
 st.set_page_config(page_title="Sieve Engine: Workbench", page_icon="⚖️", layout="wide")
 st.title("⚖️ Sieve Engine: Інтерактивний Аудит Гіпотез")
@@ -140,13 +141,26 @@ def attack_node(state, nid):
     """Атака на вузол з урахуванням відповідей користувача про його обставини (state["answers"])."""
     node = state["graph_0"][nid]
     answers = state.setdefault("answers", {}).get(nid, [])
-    try:
-        raw_attack = call_llm(
+    req_ids = [r["id"] for r in state["requirements"]]
+
+    def ask(focus):
+        raw = call_llm(
             [{"role": "system", "content": SYS_RED},
              {"role": "user", "content": attack_prompt(state["hypothesis"], state["requirements"], node,
-                                                       state.get("focus", ""), answers=answers)}],
+                                                       focus, answers=answers)}],
             model=attack_model, temperature=temperature, json_mode=True)
-        state["attacks"][nid] = parse_attack(raw_attack, node)
+        return parse_attack(raw, node, req_ids)
+
+    try:
+        focus = state.get("focus", "")
+        result = ask(focus)
+        if result.get("stance_conflict"):
+            # одна повторна спроба: модель бачить, у чому суперечність
+            retry = ask((focus + "\n" if focus else "") + "Попередня відповідь відхилена: "
+                        + result["stance_conflict"] + ". Узгодь p_attack з node_role і claim_holds.")
+            if not retry.get("stance_conflict"):
+                result = retry
+        state["attacks"][nid] = result
     except Exception as err:
         state["attacks"][nid] = {"analysis": f"⚠️ Помилка атаки: {err}", "assumptions": [], "questions": [],
                                  "p_attack": None, "mutation": None, "warnings": []}
@@ -175,7 +189,7 @@ def reattack_changed(state, nids) -> int:
                          "і чи числа відповідають умовам; mutation постав null.",
                          answers=state.get("answers", {}).get(nid, []))}],
                     model=verify_model, temperature=temperature, json_mode=True)
-                state["reattacks"][nid] = parse_attack(raw_re, new)
+                state["reattacks"][nid] = parse_attack(raw_re, new, [r["id"] for r in state["requirements"]])
                 done += 1
             except Exception as err:
                 log("warning", f"⚠️ Повторна атака на {nid} не вдалася: {type(err).__name__}")
@@ -300,6 +314,8 @@ if btn_run_analysis:
 "comparator": "<=", "value": 1, "unit": "months"} — тоді Red Team зможе запропонувати довший строк.
 Кожне обмеження користувача, де це можливо, формулюй числовим критерієм, щоб сито могло його перевірити:
 «без X» → {"metric": "x_months", "comparator": "==", "value": 0, "unit": "months"}.
+Суб'єктивну величину (страх, довіра, задоволеність) не міряй «рівнем»: формулюй критерій через подію,
+яку можна спостерегти, напр. {"metric": "accountants_agree_pilot", "comparator": ">=", "value": 2, "unit": "people"}.
 Назви метрик — латиницею в snake_case (напр. "english_learning_months").
 Для однієї метрики у вимозі і у вузлах використовуй ОДНАКОВІ "metric", "comparator" і "unit"
 (наприклад, "p99_latency", "<=", "ms"), інакше сито не зможе їх зіставити.
@@ -616,14 +632,30 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
                 if a.get("relevance") == "NONE":
                     st.caption("📎 Red Team: на вимоги плану не впливає — не атаковано, у P(успіх) не враховано.")
                 elif a.get("p_attack") is not None:
-                    st.caption(f"Оцінка LLM, що твердження хибне: {a['p_attack'] * 100:.0f}%")
+                    st.caption(f"Ризик для плану через цей вузол (оцінка LLM, T4): {a['p_attack'] * 100:.0f}%")
+                if a.get("node_role") or a.get("claim_holds"):
+                    st.caption(f"Роль вузла: {ROLE_UA.get(a.get('node_role'), 'не вказано')}; "
+                               f"твердження за аналізом: {HOLDS_UA.get(a.get('claim_holds'), 'не вказано')}")
+                if a.get("stance_conflict"):
+                    st.error(f"⚠️ Неузгоджено: {a['stance_conflict']}. Мутацію з цієї атаки не застосовано.")
                 st.info(a["analysis"] or "—")
                 for e in a.get("arithmetic_errors", []):
                     actual = f"{e['actual']:,.2f}".rstrip("0").rstrip(".").replace(",", " ").replace(".", ",")
                     st.error(f"🧮 Помилка в розрахунку: «{e['expression']}» — насправді {actual}")
+                if a.get("facts"):
+                    st.markdown("**Факти, на які спирається аналіз** (джерело вказала модель, застосунок не перевіряв):")
+                    for f in a["facts"]:
+                        st.markdown(f"- {f['text']} — _{f['basis']}_")
                 if a.get("assumptions"):
                     st.markdown("**Припущення (перевірити):**")
                     for x in a["assumptions"]:
+                        st.markdown(f"- {x}")
+                if a.get("requirement_issue"):
+                    ri = a["requirement_issue"]
+                    st.warning(f"Зауваження до вимоги {ri['requirement_id']}: {ri['issue']}")
+                if a.get("alternatives"):
+                    st.markdown("**Інші способи (рішення за вами):**")
+                    for x in a["alternatives"]:
                         st.markdown(f"- {x}")
                 if a.get("answers"):
                     st.markdown("**Ваші відповіді (висновок спирається на них):**")
@@ -633,7 +665,7 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
                     st.warning("Мутація: " + describe_mutation(node, run.graph_n.get(nid)))
                     ra = state.get("reattacks", {}).get(nid)
                     if ra and ra.get("p_attack") is not None:
-                        st.caption(f"Повторна атака на змінене твердження: ймовірність хибності {ra['p_attack'] * 100:.0f}%. "
+                        st.caption(f"Повторна атака на змінене твердження: ризик для плану {ra['p_attack'] * 100:.0f}%. "
                                    + (ra.get("analysis") or "")[:400])
                 elif nid in (run.blocked or {}):
                     st.error("Мутацію не застосовано: " + run.blocked[nid])
