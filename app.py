@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 import streamlit as st
 
+import fact_route as fr
 import llm_providers as llm
 
 import truth_seeker_fidelity as fid
@@ -36,7 +37,7 @@ if not KEYS["groq"]:
 if not KEYS["gemini"]:
     st.caption("ℹ️ Додайте GEMINI_API_KEY у Secrets, щоб атакувати й перевіряти іншою моделлю, ніж будує граф.")
 
-for key, default in {"graph_state": None, "analysis_complete": False, "run_log": []}.items():
+for key, default in {"graph_state": None, "analysis_complete": False, "run_log": [], "fact_state": None}.items():
     if key not in st.session_state:
         st.session_state[key] = default
 
@@ -110,7 +111,10 @@ with col_btn_run:
     btn_run_analysis = st.button("▶️ Запустити Повний Аналіз (Decompose + Red Team + Sieve)", type="primary", use_container_width=True)
 with col_btn_clear:
     btn_clear = st.button("🔄 Очистити", use_container_width=True)
-force_plan = st.checkbox("Аналізувати як план, навіть якщо це питання чи твердження про факт", key="force_plan")
+mode = st.radio("Що перевіряти:", ("Автоматично", "План", "Факти"), horizontal=True, key="mode",
+                help="План — мета і спосіб її досягти (Red Team, поступки, Gate). Факти — твердження про світ: "
+                     "кожне перевіряється за джерелами з пошуку Google, а цитати — на самих сторінках.")
+force_plan = mode == "План"
 
 
 def reset_choices():
@@ -122,6 +126,7 @@ if btn_clear:
     st.session_state.graph_state = None
     st.session_state.analysis_complete = False
     st.session_state.run_log = []
+    st.session_state.fact_state = None
     reset_choices()
     st.rerun()
 
@@ -130,6 +135,7 @@ if btn_run_analysis:
     st.session_state.run_log = []
     st.session_state.graph_state = None
     st.session_state.analysis_complete = False
+    st.session_state.fact_state = None
     reset_choices()
 
     if not client:
@@ -139,9 +145,10 @@ if btn_run_analysis:
     else:
         state = None
         raw = ""
-        is_plan = True
+        is_plan = mode != "Факти"
+        go_facts = mode == "Факти"
         # КРОК 0: чи це взагалі план? Питання й факти сито перетворює на нісенітницю
-        if not force_plan:
+        if mode == "Автоматично":
             with st.spinner("⏳ Перевіряю, чи текст є планом..."):
                 try:
                     cls = parse_classification(call_llm(
@@ -151,14 +158,54 @@ if btn_run_analysis:
                 except Exception as e:
                     cls = {"kind": "PLAN", "unclassified": True}
                     log("warning", f"⚠️ Не вдалося перевірити тип тексту ({type(e).__name__}), аналізую як план.")
-            if cls["kind"] != "PLAN":
+            if cls["kind"] == "FACT_CLAIM":
+                is_plan, go_facts = False, True
+                log("info", "🔎 Схоже, це твердження про факти, а не план — перевіряю їх за джерелами. "
+                            + (cls.get("reason") or ""))
+            elif cls["kind"] != "PLAN":
                 is_plan = False
                 label = {"QUESTION": "питання", "FACT_CLAIM": "твердження про факт"}.get(cls["kind"], "не план")
                 log("warning", f"🟡 Схоже, це {label}, а не план. Сито перевіряє плани: мету і спосіб її досягти. "
                                + (cls.get("reason") or ""))
                 if cls.get("reformulation"):
                     log("info", f"💡 Спробуйте так: {cls['reformulation']}")
-                log("caption", "Якщо це все ж план, поставте галочку «Аналізувати як план…» і запустіть ще раз.")
+                log("caption", "Якщо це все ж план або факти, виберіть режим «План» чи «Факти» і запустіть ще раз.")
+
+        # ГІЛКА ФАКТІВ: твердження з присудком -> пошук -> перевірка цитат на сторінках -> вердикт L9
+        if go_facts:
+            if not KEYS["gemini"]:
+                log("error", "❌ Для перевірки фактів потрібен GEMINI_API_KEY: пошук джерел іде через Google Search у Gemini.")
+            else:
+                search_model = verify_model[1] if verify_model[0] == "gemini" else MODELS["gemini"][0]
+                raw_cl = ""
+                try:
+                    with st.spinner("⏳ Розкладаю текст на твердження..."):
+                        raw_cl = call_llm([{"role": "system", "content": "Ти аналітик тверджень. Тільки валідний JSON."},
+                                           {"role": "user", "content": fr.claims_prompt(user_hypothesis)}],
+                                          model=active_model, temperature=0.0, json_mode=True)
+                        claims, cw = fr.parse_claims(raw_cl, user_hypothesis)
+                    for w in cw:
+                        log("warning", f"⚠️ {w}")
+                    facts = [c for c in claims if c["kind"] == "FACT"]
+                    if len(facts) > int(max_nodes):
+                        log("warning", f"⚠️ Фактів {len(facts)}, перевіряю перші {int(max_nodes)} (ліміт вузлів).")
+                    to_check = {c["claim_id"] for c in facts[: int(max_nodes)]}
+                    checks = []
+                    for i, c in enumerate(claims, 1):
+                        if c["kind"] == "FACT" and c["claim_id"] not in to_check:
+                            continue
+                        with st.spinner(f"⏳ Шукаю джерела: {c['claim_id']} ({i}/{len(claims)})..."):
+                            try:
+                                checks.append(fr.check_claim(
+                                    c, lambda prompt: fr.gemini_search(KEYS["gemini"], search_model, prompt), fr.http_fetch))
+                            except Exception as e:
+                                checks.append(fr.ClaimCheck(c, "ПОМИЛКА ПОШУКУ", None, [], [f"{type(e).__name__}: {e}"]))
+                    st.session_state.fact_state = {"claims": claims, "checks": checks, "model": search_model}
+                    log("success", f"✅ Тверджень: {len(claims)}, з них перевірено фактів: {len(to_check)}.")
+                except Exception as e:
+                    log("error", f"❌ Помилка гілки фактів: {type(e).__name__}: {e}")
+                    if raw_cl:
+                        log("code", raw_cl[:3000])
 
         # КРОК 1: Декомпозиція
         if is_plan:
@@ -312,6 +359,32 @@ for kind, text in st.session_state.run_log:
             st.code(text)
     else:
         getattr(st, kind)(text)
+
+# ==================== РЕЗУЛЬТАТИ: ФАКТИ ====================
+facts_state = st.session_state.fact_state
+if facts_state:
+    st.divider()
+    st.subheader("🔎 Перевірка фактів")
+    st.caption(f"Пошук: Google Search у {facts_state['model']}. Доказ рахується лише тоді, коли застосунок сам "
+               f"знайшов цитату на сторінці (T3). Для вердикту потрібні щонайменше 3 незалежні домени; "
+               "поріг не калібровано.")
+    icon = {"ПІДТВЕРДЖЕНО": "✅", "СПРОСТОВАНО": "❌", "НЕДОСТАТНЬО ДОКАЗІВ": "🟡",
+            "НЕ ПЕРЕВІРЯЄТЬСЯ": "⚪", "ПОМИЛКА ПОШУКУ": "⚠️"}
+    for chk in facts_state["checks"]:
+        c = chk.claim
+        p = f" · P(хибне) {chk.p_false * 100:.0f}%" if chk.p_false is not None else ""
+        with st.expander(f"{icon.get(chk.verdict, '')} {c['claim_id']}: {c['statement']} — {chk.verdict}{p}",
+                         expanded=c["kind"] == "FACT"):
+            if not c["quote_in_text"]:
+                st.caption("🔎 Цього формулювання немає у вашому тексті — перевірте, чи модель правильно його зрозуміла.")
+            for w in chk.warnings:
+                st.caption(f"ℹ️ {w}")
+            if c["kind"] == "FACT" and not chk.evidence and chk.verdict != "ПОМИЛКА ПОШУКУ":
+                st.write("Джерел, які пройшли перевірку, немає.")
+            for e in chk.evidence:
+                mark = "✅ цитату знайдено на сторінці" if e.get("verified") else f"❌ {e.get('reason', '')}"
+                stance = {"SUPPORTS": "підтверджує", "REFUTES": "спростовує", "UNCLEAR": "не вирішує"}[e["stance"]]
+                st.markdown(f"- **{stance}** · [{e['title'] or e['domain']}]({e['url']}) · {mark}  \n  _«{e['quote']}»_")
 
 # ==================== РЕЗУЛЬТАТИ ====================
 state = st.session_state.graph_state
