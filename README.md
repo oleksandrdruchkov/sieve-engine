@@ -18,4 +18,4 @@ streamlit run app.py          # ключ GROQ_API_KEY у .streamlit/secrets.toml
 ```bash
 python3 test_pipeline.py      # шлях застосунку: відповідь LLM -> граф -> Fidelity (без мережі)
 python3 test_fidelity.py
-python3 test_materialize.py   # потребує truth_seeker_examples.json (поки не додано в репозиторій)
+python3 test_materialize.py   # L9 і Ledger на truth_seeker_examples.json
