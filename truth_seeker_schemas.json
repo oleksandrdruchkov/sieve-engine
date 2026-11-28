@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://example.local/truth-seeker/schemas-v1.json",
   "title": "Шукач істини: Task і Ledger (v1)",
-  "description": "Використання: валідувати екземпляр проти {\"$ref\": \"#/$defs/Task\"} або {\"$ref\": \"#/$defs/LedgerRecord\"}. Інваріанти, яких схема не виражає (порядок low<=mid<=high, lr_effective = cap(lr_raw), ланцюг хешів, відтворюваність вердикту з evidence_ids, передбачення раніше за результат), потрібно перевіряти кодом.",
+  "description": "Використання: валідувати екземпляр проти {\"$ref\": \"#/$defs/Task\"} або {\"$ref\": \"#/$defs/LedgerRecord\"}. Інваріанти, яких схема не виражає (порядок low<=mid<=high, lr_effective = cap(lr_raw), ланцюг хешів, відтворюваність вердикту з evidence_ids, передбачення раніше за результат), потрібно перевіряти кодом. v1.2: додано Requirement, Node, GOAL_FREEZE, CONCESSION, FIDELITY, AGGREGATE.",
   "$defs": {
     "Sha256": {
       "type": "string",
@@ -967,7 +967,11 @@
       "type": "object",
       "properties": {
         "schema_version": {
-          "const": "1.0"
+          "enum": [
+            "1.0",
+            "1.1",
+            "1.2"
+          ]
         },
         "record_id": {
           "$ref": "#/$defs/Id"
@@ -991,7 +995,11 @@
             "VERDICT",
             "ROUTING",
             "MUTATION",
-            "TASK_EVENT"
+            "TASK_EVENT",
+            "AGGREGATE",
+            "GOAL_FREEZE",
+            "CONCESSION",
+            "FIDELITY"
           ]
         },
         "epoch": {
@@ -1166,7 +1174,680 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "AGGREGATE"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/AggregatePayload"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "GOAL_FREEZE"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/GoalFreezePayload"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "CONCESSION"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/ConcessionPayload"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "FIDELITY"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/FidelityPayload"
+              }
+            }
+          }
         }
+      ]
+    },
+    "Comparator": {
+      "enum": [
+        ">=",
+        "<=",
+        ">",
+        "<",
+        "=="
+      ]
+    },
+    "Quantity": {
+      "type": "object",
+      "properties": {
+        "metric": {
+          "type": "string",
+          "minLength": 1
+        },
+        "comparator": {
+          "$ref": "#/$defs/Comparator"
+        },
+        "value": {
+          "type": "number"
+        },
+        "unit": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "metric",
+        "comparator",
+        "value",
+        "unit"
+      ]
+    },
+    "Priority": {
+      "enum": [
+        "MUST",
+        "SHOULD",
+        "COULD"
+      ]
+    },
+    "Requirement": {
+      "description": "Вимога замороженого GoalContract. USER_STATED мусить мати дослівну цитату з запиту.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "priority": {
+          "$ref": "#/$defs/Priority"
+        },
+        "source": {
+          "enum": [
+            "USER_STATED",
+            "INFERRED"
+          ]
+        },
+        "source_quote": {
+          "type": "string",
+          "minLength": 1
+        },
+        "confirmed_by_user": {
+          "type": "boolean"
+        },
+        "criteria": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Quantity"
+          }
+        },
+        "scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "max_horizon_days": {
+          "type": "number",
+          "minimum": 0
+        },
+        "weight": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "acceptance": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "text",
+        "priority",
+        "source",
+        "confirmed_by_user"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "source": {
+                "const": "USER_STATED"
+              }
+            },
+            "required": [
+              "source"
+            ]
+          },
+          "then": {
+            "required": [
+              "source_quote"
+            ]
+          }
+        }
+      ]
+    },
+    "Node": {
+      "description": "Вузол графу. node_hash = sha256 канонічного змісту (див. truth_seeker_fidelity.node_content).",
+      "type": "object",
+      "properties": {
+        "node_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "enum": [
+            "CLAIM",
+            "ACTION",
+            "GOAL",
+            "ASSUMPTION"
+          ]
+        },
+        "statement": {
+          "type": "string",
+          "minLength": 1
+        },
+        "quantities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Quantity"
+          }
+        },
+        "scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "conditions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "horizon_days": {
+          "type": "number",
+          "minimum": 0
+        },
+        "serves": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "requires": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "q": {
+          "$ref": "#/$defs/Prob"
+        },
+        "n_eff": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "node_hash": {
+          "$ref": "#/$defs/Sha256"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "node_id",
+        "kind",
+        "statement",
+        "quantities",
+        "serves",
+        "requires",
+        "q",
+        "node_hash"
+      ]
+    },
+    "GoalFreezePayload": {
+      "type": "object",
+      "properties": {
+        "request_text": {
+          "type": "string"
+        },
+        "requirements": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/Requirement"
+          }
+        },
+        "contract_hash": {
+          "$ref": "#/$defs/Sha256"
+        },
+        "frozen_at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "request_text",
+        "requirements",
+        "contract_hash"
+      ]
+    },
+    "ConcessionPayload": {
+      "type": "object",
+      "properties": {
+        "concession_id": {
+          "type": "string",
+          "pattern": "^conc-[0-9a-f]{16}$"
+        },
+        "requirement_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "priority": {
+          "$ref": "#/$defs/Priority"
+        },
+        "kind": {
+          "enum": [
+            "RELAXED_THRESHOLD",
+            "NARROWED_SCOPE",
+            "ADDED_CONDITION",
+            "DELAYED_HORIZON",
+            "DROPPED_CRITERION",
+            "DROPPED_REQUIREMENT",
+            "JUDGE_FINDING"
+          ]
+        },
+        "effect_on_requirement": {
+          "enum": [
+            "NONE",
+            "WEAKENED",
+            "DROPPED"
+          ]
+        },
+        "detail": {
+          "type": "object"
+        },
+        "nodes_before": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "nodes_after": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "caused_by": {
+          "type": "object",
+          "properties": {
+            "mutation_record_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Id"
+              }
+            },
+            "attack_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Id"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mutation_record_ids",
+            "attack_ids"
+          ]
+        },
+        "delta_p": {
+          "type": "number",
+          "minimum": -1,
+          "maximum": 1
+        },
+        "needs_user_decision": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "concession_id",
+        "requirement_id",
+        "priority",
+        "kind",
+        "effect_on_requirement",
+        "detail",
+        "caused_by",
+        "needs_user_decision"
+      ]
+    },
+    "FidelityPayload": {
+      "type": "object",
+      "properties": {
+        "contract_hash": {
+          "$ref": "#/$defs/Sha256"
+        },
+        "graph_0_hash": {
+          "$ref": "#/$defs/Sha256"
+        },
+        "graph_n_hash": {
+          "$ref": "#/$defs/Sha256"
+        },
+        "gate": {
+          "type": "object",
+          "properties": {
+            "result": {
+              "enum": [
+                "PASS",
+                "PASS_WITH_CONSENT",
+                "NEEDS_REVIEW",
+                "FAIL"
+              ]
+            },
+            "reasons": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "rule": {
+                    "enum": [
+                      "MUST_UNMET",
+                      "MUST_WEAKENED",
+                      "MUST_DROPPED",
+                      "CONSENT_USED",
+                      "UNCONFIRMED_MUST",
+                      "JUDGE_PENDING",
+                      "LOW_ALIGNMENT"
+                    ]
+                  },
+                  "requirement_id": {
+                    "$ref": "#/$defs/Id"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "rule"
+                ]
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "result",
+            "reasons"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "result": {
+                    "enum": [
+                      "FAIL",
+                      "NEEDS_REVIEW",
+                      "PASS_WITH_CONSENT"
+                    ]
+                  }
+                },
+                "required": [
+                  "result"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "reasons": {
+                    "minItems": 1
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "alignment_score": {
+          "$ref": "#/$defs/Prob"
+        },
+        "must_summary": {
+          "type": "object",
+          "properties": {
+            "total": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "preserved": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "weakened": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "dropped": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "total",
+            "preserved",
+            "weakened",
+            "dropped"
+          ]
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "concession_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "approved_concession_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "node_diff": {
+          "type": "object"
+        },
+        "judge_queue": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "mutation_record_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "p_trajectory": {
+          "type": "object",
+          "properties": {
+            "start": {
+              "$ref": "#/$defs/Prob"
+            },
+            "end": {
+              "$ref": "#/$defs/Prob"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "start",
+            "end"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "contract_hash",
+        "graph_0_hash",
+        "graph_n_hash",
+        "gate",
+        "alignment_score",
+        "must_summary",
+        "requirements",
+        "concession_ids",
+        "approved_concession_ids",
+        "node_diff",
+        "judge_queue",
+        "mutation_record_ids"
+      ],
+      "allOf": [
+        {
+          "description": "PASS неможливий, якщо є послаблена чи відкинута MUST-вимога",
+          "if": {
+            "properties": {
+              "gate": {
+                "properties": {
+                  "result": {
+                    "const": "PASS"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "must_summary": {
+                "properties": {
+                  "weakened": {
+                    "maximum": 0
+                  },
+                  "dropped": {
+                    "maximum": 0
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AggregatePayload": {
+      "description": "Знімок L9 (truth_seeker_materialize.evaluate).",
+      "type": "object",
+      "properties": {
+        "goal_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "graph_version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ledger_cutoff_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "as_of": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "mc": {
+          "type": "object"
+        },
+        "p_success": {
+          "type": "object",
+          "properties": {
+            "point": {
+              "$ref": "#/$defs/Prob"
+            },
+            "median": {
+              "$ref": "#/$defs/Prob"
+            },
+            "p10": {
+              "$ref": "#/$defs/Prob"
+            },
+            "p90": {
+              "$ref": "#/$defs/Prob"
+            }
+          },
+          "required": [
+            "point",
+            "median",
+            "p10",
+            "p90"
+          ]
+        },
+        "attack_summary": {
+          "type": "array"
+        },
+        "risk_register": {
+          "type": "array"
+        },
+        "residual_el_sum": {
+          "type": "number",
+          "minimum": 0
+        },
+        "needs_reroute": {
+          "type": "array"
+        },
+        "off_path_attacks": {
+          "type": "array"
+        },
+        "excluded_evidence": {
+          "type": "array"
+        },
+        "regeneration_triggers": {
+          "type": "array"
+        }
+      },
+      "required": [
+        "goal_id",
+        "graph_version",
+        "ledger_cutoff_seq",
+        "p_success"
       ]
     }
   }
