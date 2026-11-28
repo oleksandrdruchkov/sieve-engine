@@ -8,7 +8,14 @@
 * **Епістеміологічне сито:** ієрархія доказів від $T4$ (судження LLM) до $T0$ (математичні розрахунки та код)[cite: 12].
 * **Goal Fidelity Sieve:** захист від ерозії бізнес-вимог (Goal Drift) під час мікрохірургії графу.
 
+## Запуск застосунку
+```bash
+pip install -r requirements.txt
+streamlit run app.py          # ключ GROQ_API_KEY у .streamlit/secrets.toml або в Secrets на Streamlit Cloud
+```
+
 ## Запуск тестів
 ```bash
-python3 test_materialize.py
+python3 test_pipeline.py      # шлях застосунку: відповідь LLM -> граф -> Fidelity (без мережі)
 python3 test_fidelity.py
+python3 test_materialize.py   # потребує truth_seeker_examples.json (поки не додано в репозиторій)

@@ -19,7 +19,11 @@ sys.path.insert(0, HERE)
 import truth_seeker_materialize as tm  # noqa: E402
 
 SCHEMA = json.load(open(os.path.join(HERE, "truth_seeker_schemas.json"), encoding="utf-8"))
-EX = json.load(open(os.path.join(HERE, "truth_seeker_examples.json"), encoding="utf-8"))
+EX_PATH = os.path.join(HERE, "truth_seeker_examples.json")
+if not os.path.exists(EX_PATH):
+    sys.exit("✗ Немає файлу truth_seeker_examples.json (Ledger і граф v13 для тестів L9): "
+             "його не було додано в репозиторій. Додайте файл і запустіть тест знову.")
+EX = json.load(open(EX_PATH, encoding="utf-8"))
 
 
 # ------------------------------------------------------------ міні-валідатор
