@@ -1,0 +1,117 @@
+"""
+Тести гілки фактів без мережі: розбір тверджень, джерела з пошуку, перевірка цитат, вердикт L9.
+Запуск:  python3 test_fact_route.py
+"""
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fact_route as fr  # noqa: E402
+
+FAILS = []
+
+
+def expect(name, cond, detail=""):
+    print(("   ✓ " if cond else "   ✗ ") + name + (f"   [{detail}]" if detail else ""))
+    if not cond:
+        FAILS.append(name)
+
+
+TEXT = ("Оця схильність мовних моделей іноді «домальовувати» факти або згладжувати кути. "
+        "Моделі мають чесно сказати «я не знаю». Ейфелеву вежу збудували у 1889 році.")
+
+print("F1. Розбір на твердження")
+raw = json.dumps({"claims": [
+    {"claim_id": "c-1", "statement": "Мовні моделі іноді вигадують факти", "kind": "FACT",
+     "source_quote": "схильність мовних моделей іноді «домальовувати» факти", "search_query": "LLM hallucination"},
+    {"claim_id": "c-2", "statement": "Моделі мають чесно казати «я не знаю»", "kind": "norm",
+     "source_quote": "Моделі мають чесно сказати"},
+    {"claim_id": "c-3", "statement": "Вежа", "kind": "FACT", "source_quote": "вежу"},
+    {"claim_id": "c-4", "statement": "Ейфелеву вежу збудували у 1889 році", "kind": "FACT",
+     "source_quote": "Ейфелеву вежу збудовано 1889"},
+    {"statement": "x", "kind": "MAYBE"}]}, ensure_ascii=False)
+claims, warns = fr.parse_claims(raw, TEXT)
+K = {c["claim_id"]: c for c in claims}
+expect("типи: FACT, NORM (з малих літер), закоротке → NOT_A_CLAIM, невідомий → NOT_A_CLAIM",
+       [c["kind"] for c in claims] == ["FACT", "NORM", "NOT_A_CLAIM", "FACT", "NOT_A_CLAIM"], str(claims))
+expect("цитата звіряється з текстом: c-1 є, c-4 переписана", K["c-1"]["quote_in_text"] and not K["c-4"]["quote_in_text"]
+       and any("c-4" in w for w in warns), str(warns))
+expect("без search_query запит = саме твердження", K["c-2"]["search_query"] == K["c-2"]["statement"])
+
+print("F2. Відповідь пошуку і джерела")
+answer = """Ось що знайдено.
+```json
+{"sources": [
+ {"url": "https://www.nature.com/articles/abc", "title": "Nature", "quote": "Large language models are known to fabricate facts in a share of answers", "stance": "SUPPORTS"},
+ {"url": "https://arxiv.org/abs/2401.1", "title": "arXiv", "quote": "Hallucination remains a persistent failure mode of current LLMs", "stance": "supports"},
+ {"url": "https://made-up.example/page", "title": "Вигадане", "quote": "щось", "stance": "REFUTES"}]}
+```"""
+resp = {"steps": [{"type": "thought", "summary": []},
+                  {"type": "google_search_call", "arguments": {"queries": ["LLM hallucination"]}},
+                  {"type": "model_output", "content": [{"type": "text", "text": answer, "annotations": [
+                      {"type": "url_citation", "url": "https://nature.com/articles/abc/", "title": "nature.com",
+                       "start_index": 0, "end_index": 5},
+                      {"type": "url_citation", "url": "https://vertexaisearch.cloud.google.com/redirect/xyz",
+                       "title": "arxiv.org", "start_index": 0, "end_index": 5}]}]}]}
+text, cited = fr.parse_search(resp)
+expect("текст і анотації з model_output", "sources" in text and len(cited) == 2)
+ev, ew = fr.parse_evidence(text, cited)
+expect("джерело, якого не повертав пошук, відкинуто; збіг за доменом+шляхом і за назвою-доменом",
+       [e["domain"] for e in ev] == ["nature.com", "arxiv.org"] and any("made-up" in w for w in ew), str(ew))
+expect("stance нормалізовано", [e["stance"] for e in ev] == ["SUPPORTS", "SUPPORTS"])
+expect("відповідь без JSON → порожньо з попередженням", fr.parse_evidence("просто текст", cited)[0] == [])
+
+print("F3. Перевірка цитати на сторінці")
+PAGE = ("<html><script>var x='Large language models are known';</script><body><p>Large language "
+        "models are known to <b>fabricate</b> facts&nbsp;in a share of answers.</p></body></html>")
+fetch = lambda url: (url, PAGE)  # noqa: E731
+expect("цитата крізь теги й &nbsp; знайдена",
+       fr.verify_quote("u", "Large language models are known to fabricate facts in a share of answers", fetch)["verified"])
+expect("текст лише зі <script> не рахується",
+       not fr.verify_quote("u", "var x Large language models are known to", fetch)["verified"])
+expect("коротка цитата не доводить нічого", fr.verify_quote("u", "fabricate facts", fetch)["reason"].startswith("цитата коротша"))
+def broken(url): raise TimeoutError
+expect("сторінка недоступна → не перевірено", not fr.verify_quote("u", "a b c d e f g", broken)["verified"])
+
+print("F4. Вердикт")
+def E(dom, stance, ok): return {"domain": dom, "url": dom, "stance": stance, "verified": ok}
+v, p = fr.claim_verdict([E("a.com", "SUPPORTS", True), E("b.org", "SUPPORTS", True), E("c.net", "SUPPORTS", True)])
+expect("3 незалежні домени з перевіреними цитатами → ПІДТВЕРДЖЕНО", v == "ПІДТВЕРДЖЕНО" and p < 0.05, f"{v} {p:.3f}")
+v, p = fr.claim_verdict([E("a.com", "SUPPORTS", True), E("b.org", "SUPPORTS", True)])
+expect("2 домени — ще не досить", v == "НЕДОСТАТНЬО ДОКАЗІВ", f"{p:.3f}")
+v, _ = fr.claim_verdict([E("a.com", "SUPPORTS", True)] * 5)
+expect("5 цитат з одного домену = один кластер", v == "НЕДОСТАТНЬО ДОКАЗІВ")
+v, _ = fr.claim_verdict([E(f"d{i}.com", "SUPPORTS", False) for i in range(6)])
+expect("лише неперевірені цитати (T4) вердикту не закривають", v == "НЕДОСТАТНЬО ДОКАЗІВ")
+v, _ = fr.claim_verdict([E("a.com", "SUPPORTS", True), E("b.org", "SUPPORTS", True), E("c.net", "SUPPORTS", False)])
+expect("неперевірена цитата не «дотискає» до вердикту (2 перевірені + 1 ні)", v == "НЕДОСТАТНЬО ДОКАЗІВ")
+v, p = fr.claim_verdict([E("a.com", "REFUTES", True), E("b.org", "REFUTES", True), E("c.net", "REFUTES", True)])
+expect("3 домени спростовують → СПРОСТОВАНО", v == "СПРОСТОВАНО" and p > 0.95, f"{p:.3f}")
+v, _ = fr.claim_verdict([E("a.com", "SUPPORTS", True), E("b.org", "REFUTES", True), E("c.net", "SUPPORTS", True)])
+expect("суперечливі джерела → НЕДОСТАТНЬО ДОКАЗІВ", v == "НЕДОСТАТНЬО ДОКАЗІВ")
+
+print("F5. Увесь шлях для одного твердження")
+pages = {"https://www.nature.com/articles/abc": PAGE,
+         "https://arxiv.org/abs/2401.1": "<p>Hallucination remains a persistent failure mode of current LLMs.</p>"}
+res = fr.check_claim(K["c-1"], lambda prompt: resp, lambda u: (u, pages[u]))
+expect("обидві цитати перевірено, але 2 домени → НЕДОСТАТНЬО ДОКАЗІВ, вигадане джерело у попередженнях",
+       [e["verified"] for e in res.evidence] == [True, True] and res.verdict == "НЕДОСТАТНЬО ДОКАЗІВ"
+       and res.warnings, f"{res.verdict} {res.warnings}")
+norm = fr.check_claim(K["c-2"], lambda p: 1 / 0, None)
+expect("NORM не шукається і має пояснення", norm.verdict == "НЕ ПЕРЕВІРЯЄТЬСЯ" and "мета" in norm.warnings[0])
+
+print("F6. Виклик Interactions API")
+seen = {}
+class R:
+    status_code = 200
+    def json(self): return {"steps": []}
+def post(url, timeout, headers, json):
+    seen.update(url=url, headers=headers, body=json); return R()
+fr.gemini_search("KEY", "gemini-3.8-flash", "запит", post=post)
+expect("endpoint interactions, ключ у x-goog-api-key, інструмент google_search",
+       seen["url"] == fr.INTERACTIONS_URL and seen["headers"]["x-goog-api-key"] == "KEY"
+       and seen["body"]["tools"] == [{"type": "google_search"}] and seen["body"]["input"] == "запит")
+
+print(f"\nПідсумок: {'усе пройдено' if not FAILS else 'ПРОВАЛИ: ' + ', '.join(FAILS)}")
+sys.exit(1 if FAILS else 0)
