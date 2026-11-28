@@ -133,6 +133,7 @@ if btn_clear:
 
 # ==================== Атака, повторна атака, сито (спільне для обох фаз) ====================
 SYS_RED = "Ти суворий Red Team аналітик. Відповідаєш українською і лише JSON-об'єктом."
+DECISIONS = ("RELAX_CONSTRAINT", "STRATEGY_CHOICE")   # питання «так / ні / не знаю» про зміну плану
 
 
 def attack_node(state, nid):
@@ -480,7 +481,7 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
     else:
         st.success("✅ План пройшов без поступок.")
     if run.questions:
-        st.warning("❓ Є питання про ваші обмеження без відповіді (нижче). Поки ви не відповіли, висновок "
+        st.warning("❓ Є питання про зміни плану без відповіді (нижче). Поки ви не відповіли, висновок "
                    "стосується плану без запропонованих змін, а ризик, який їх спричинив, лишається відкритим.")
     for r in res.gate.get("reasons", []):
         st.markdown(f"- **{r.get('rule', '?')}** ({r.get('requirement_id', '')}): {r.get('detail', '')}")
@@ -508,8 +509,8 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
         st.caption("Сито не вгадує те, що знаєте лише ви. Про власні обставини ваша відповідь — факт; "
                    "про світ — ні: там потрібне джерело (режим «Факти»). «Не знаю» — нормальна відповідь.")
         for q in open_qs:
-            if q["kind"] == "RELAX_CONSTRAINT":
-                st.radio(f"🔒 {q['text']}", ("Не знаю", "Так", "Ні"), horizontal=True, key=f"ans_{q['id']}")
+            if q["kind"] in DECISIONS:
+                st.radio(("🔒 " if q["kind"] == "RELAX_CONSTRAINT" else "🧭 ") + q["text"], ("Не знаю", "Так", "Ні"), horizontal=True, key=f"ans_{q['id']}")
             else:
                 st.text_input(f"🙋 {q['node_id']}: {q['text']}", key=f"ans_{q['id']}",
                               placeholder="Ваша відповідь або «не знаю»")
@@ -520,9 +521,14 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
                 if not ans or ans.lower() in ("не знаю", "незнаю"):
                     continue
                 answered[q["id"]] = ans
-                if q["kind"] == "RELAX_CONSTRAINT":
+                if q["kind"] in DECISIONS:
                     if ans == "Так":
                         state.setdefault("allow_relax", set()).add(q["id"])
+                    elif ans == "Ні":
+                        # відмова — теж знання: Red Team шукатиме інший спосіб
+                        state.setdefault("answers", {}).setdefault(q["node_id"], []).append(
+                            (q["text"], "Ні, не приймаю — шукай інший спосіб"))
+                        to_attack.add(q["node_id"])
                 else:
                     state.setdefault("answers", {}).setdefault(q["node_id"], []).append((q["text"], ans))
                     to_attack.add(q["node_id"])
@@ -542,7 +548,7 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
                 for qq, aa in pairs:
                     st.markdown(f"- **{nid}** · {qq} — _{aa}_")
             for nid in run.relaxed or []:
-                st.markdown(f"- **{nid}** · обмеження змінено за вашою згодою: "
+                st.markdown(f"- **{nid}** · змінено за вашою згодою: "
                             + describe_mutation(state["graph_0"][nid], run.graph_n.get(nid)))
 
     # --- Поступки

@@ -260,6 +260,11 @@ def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = 
     mutation null, і одним реченням поясни чому. Неважливе — не те саме, що хибне.
 11. Кожен ризик має спиратися на гіпотезу, вимоги або відповіді користувача. Ризик, якого там немає
     («розпорошення уваги», «зайві поїздки»), — це припущення: пиши його в "assumptions", а не як факт.
+    Не пиши «гарантовано», «неможливо», «єдиний варіант», якщо це не випливає з розрахунку.
+12. Обирати за користувача стратегію чи покладатися на ресурси, час або згоду інших людей (родини,
+    партнерів) — не твоя роль. Альтернативи опиши в "analysis". Якщо мутація все ж звужує план до
+    одного варіанту або спирається на чужі ресурси, постав у ній "choice": true (у сумніві — true):
+    застосунок спитає користувача, а не застосує її сам.
 {('Фокус атаки: ' + focus.strip()) if focus.strip() else ''}
 
 Поверни лише JSON-об'єкт:
@@ -271,6 +276,7 @@ def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = 
   "mutation": null або {{"action": "REVISE" або "DROP",
                "quantities": [{{"metric": "...", "comparator": "...", "value": число, "unit": "..."}}],
                "add_conditions": ["умова, за якої твердження справджується"],
+               "choice": true, якщо умова обирає спосіб чи спирається на інших людей, інакше false,
                "remove_scope": ["тег обсягу, який більше не покривається"]}}}}"""
 
 
@@ -340,7 +346,8 @@ def parse_attack(raw: str, node: dict) -> dict:
                     qs.append(q)
                 else:
                     warnings.append(f"метрику «{q['metric']} {q['comparator']} {q['unit']}» у вузлі не знайдено — пропущено")
-            clean = {"action": "REVISE", "quantities": qs,
+            clean = {"action": "REVISE", "quantities": qs, "choice": mut.get("choice") is True
+                     or str(mut.get("choice", "")).strip().lower() == "true",
                      "add_conditions": [str(x).strip() for x in mut.get("add_conditions") or [] if str(x).strip()],
                      "remove_scope": [str(x).strip() for x in mut.get("remove_scope") or [] if str(x).strip()]}
     analysis = str(data.get("analysis", "")).strip()
@@ -445,8 +452,8 @@ class SieveRun:
     blocked: dict = None   # node_id -> причина, чому мутацію не застосовано
     unverified: list = None  # змінені вузли без повторної атаки: ризик лишився як був
     lost: list = None      # MUST-вимоги без жодного вузла після мутацій
-    questions: list = None   # мутації, що порушили б обмеження користувача: рішення за ним
-    relaxed: list = None     # вузли, де обмеження змінено за згодою користувача
+    questions: list = None   # мутації, що порушили б обмеження чи обирають спосіб: рішення за користувачем
+    relaxed: list = None     # вузли, де мутацію застосовано за згодою користувача
 
 
 def constraint_breaks(old: dict, new, requirements) -> list:
@@ -500,7 +507,19 @@ def run_sieve(graph_0: dict, attacks: dict, now: str, reattacks=None, requiremen
         if new is old:
             continue
         breaks = constraint_breaks(old, new, requirements)
-        if breaks:
+        added = sorted(set(new.get("conditions", [])) - set(old.get("conditions", []))) if new else []
+        choice = bool((atk.get("mutation") or {}).get("choice")) and bool(added)
+        if choice and not breaks:
+            text = f"Чи приймаєте для «{old['statement']}» умову: " + "; ".join(f"«{c}»" for c in added) + "?"
+            qid = question_id(nid, text)
+            if qid in allow_relax:
+                relaxed.append(nid)
+            else:
+                questions.append({"id": qid, "kind": "STRATEGY_CHOICE", "node_id": nid, "text": text,
+                                  "conditions": added})
+                blocked[nid] = "мутація обирає за вас спосіб — потрібна ваша відповідь"
+                continue
+        elif breaks:
             text = "; ".join(f"Чи готові змінити вашу вимогу {b['requirement_id']}: {b['metric']} "
                              f"{b['comparator']} {b['limit']:g} {b['unit']} → {b['to']:g} {b['unit']}?".replace("  ", " ")
                              for b in breaks)
