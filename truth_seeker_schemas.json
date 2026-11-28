@@ -934,7 +934,8 @@
             "REMOVE_SUBTREE",
             "ADD_NODE",
             "RETYPE_EDGE",
-            "MERGE_NODES"
+            "MERGE_NODES",
+            "REVISE_NODE"
           ]
         },
         "cause_attack_id": {
