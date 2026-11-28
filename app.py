@@ -50,7 +50,8 @@ def call_llm(messages, model, temperature, json_mode=False, retries=3):
             if ("429" in msg or "rate" in msg.lower()) and attempt < retries - 1:
                 time.sleep(5 * (attempt + 1))  # ліміт запитів на хвилину
                 continue
-            if json_mode and "response_format" in msg and attempt < retries - 1:
+            if ("response_format" in kwargs and attempt < retries - 1
+                    and ("400" in msg or "response_format" in msg or "json" in msg.lower())):
                 kwargs.pop("response_format", None)  # модель не підтримує JSON mode
                 continue
             raise
@@ -65,7 +66,8 @@ st.subheader("📋 Конфігурація аналізу")
 col_model, col_temp, col_max = st.columns(3)
 with col_model:
     # Перевірте актуальний список: https://console.groq.com/docs/models
-    active_model = st.selectbox("Модель Groq:", ("llama-3.3-70b-versatile", "openai/gpt-oss-120b"), index=0)
+    # llama-3.3-70b-versatile Groq вимкнув 16.08.2026 (model_not_found); заміни за console.groq.com/docs/deprecations
+    active_model = st.selectbox("Модель Groq:", ("openai/gpt-oss-120b", "qwen/qwen3.6-27b"), index=0)
 with col_temp:
     temperature = st.slider("Температура LLM (дослідницькість):", 0.0, 1.0, 0.3)
 with col_max:
