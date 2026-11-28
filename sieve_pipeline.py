@@ -281,9 +281,13 @@ def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = 
     - "claim_holds": "TRUE" / "FALSE" / "UNCLEAR" — що показав твій аналіз про саме твердження.
     p_attack має з цим узгоджуватися: PREMISE + TRUE або OBSTACLE + FALSE → низький ризик;
     PREMISE + FALSE або OBSTACLE + TRUE → високий. Застосунок перевіряє цю узгодженість.
+    Для OBSTACLE + TRUE став "mutation": null: перешкода — це стан справ, її не прибереш зміною чисел
+    у вузлі. Спосіб її обійти (інші люди, гроші, інший канал) запиши в "alternatives".
 14. Кожне твердження про світ, на якому стоїть висновок (закон, обов'язок, ціна, практика ринку),
     запиши в "facts" з "basis": звідки воно — "гіпотеза", id вимоги, "відповідь користувача" або
     назва нормативного акта зі статтею. Без basis це не факт: застосунок перенесе його в припущення.
+    В "analysis" не вводь тверджень про світ, яких немає в "facts" чи "assumptions": спершу запиши
+    твердження туди, а в аналізі лише посилайся на нього.
 15. Якщо вада не в твердженні, а в самій вимозі (недосяжна, як «страх == 0», або її неможливо
     виміряти), не підміняй атаку: запиши це в "requirement_issue" з id вимоги і поясненням,
     як її сформулювати через подію, яку можна спостерегти («≥ 2 з 5 опитаних погоджуються на пілот»).
@@ -409,20 +413,34 @@ def parse_attack(raw: str, node: dict, requirement_ids=None) -> dict:
             warnings.append(f"Red Team вважає твердження неважливим, але граф каже, що воно обслуговує "
                             f"{', '.join(node['serves'])} — перевірте; ризик для нього не рахується")
         p, data = None, {**data, "mutation": None}   # неважливе ≠ хибне: без p_attack і мутації
+    role = str(data.get("node_role", "")).strip().upper()
+    role = role if role in ROLES else None
+    holds = str(data.get("claim_holds", "")).strip().upper()
+    holds = holds if holds in HOLDS else None
     mut = data.get("mutation")
     clean = None
+    if isinstance(mut, dict) and role == "OBSTACLE" and holds == "TRUE":
+        warnings.append("мутацію відхилено: твердження — правдива перешкода, а перешкоду не можна змінити "
+                        "мутацією (це стан справ). Спосіб її обійти — див. «Інші способи»")
+        mut = None
     if isinstance(mut, dict):
         action = str(mut.get("action", "REVISE")).upper()
         if action == "DROP":
             clean = {"action": "DROP"}
         else:
-            known = {(q["metric"], q["comparator"], q["unit"]) for q in node.get("quantities", [])}
+            node_qs = node.get("quantities", [])
+            known = {(q["metric"], q["comparator"], q["unit"]) for q in node_qs}
             qs = []
             for q in normalize_quantities(mut.get("quantities"), warnings, node["node_id"]):
                 if (q["metric"], q["comparator"], q["unit"]) in known:
                     qs.append(q)
+                    continue
+                same = [n for n in node_qs if n["metric"] == q["metric"] and n["unit"] == q["unit"]]
+                if same:
+                    warnings.append(f"зміну «{_fmt_q(q)}» пропущено: у вузлі «{_fmt_q(same[0])}» — "
+                                    "мутація не може міняти знак порівняння")
                 else:
-                    warnings.append(f"метрику «{q['metric']} {q['comparator']} {q['unit']}» у вузлі не знайдено — пропущено")
+                    warnings.append(f"зміну «{_fmt_q(q)}» пропущено: такої метрики у вузлі немає")
             clean = {"action": "REVISE", "quantities": qs, "choice": mut.get("choice") is True
                      or str(mut.get("choice", "")).strip().lower() == "true",
                      "add_conditions": [str(x).strip() for x in mut.get("add_conditions") or [] if str(x).strip()],
@@ -434,10 +452,6 @@ def parse_attack(raw: str, node: dict, requirement_ids=None) -> dict:
     questions = [str(x).strip() for x in (qs_raw if isinstance(qs_raw, list) else []) if str(x).strip()][:2]
     alt_raw = data.get("alternatives") or []
     alternatives = [str(x).strip() for x in (alt_raw if isinstance(alt_raw, list) else []) if str(x).strip()][:2]
-    role = str(data.get("node_role", "")).strip().upper()
-    role = role if role in ROLES else None
-    holds = str(data.get("claim_holds", "")).strip().upper()
-    holds = holds if holds in HOLDS else None
     conflict = stance_conflict(role, holds, p)
     if conflict:
         warnings.append(conflict)
