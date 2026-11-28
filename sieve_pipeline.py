@@ -75,8 +75,18 @@ def normalize_quantities(items, warnings, where):
     return out
 
 
-def normalize_graph(data: dict):
-    """Перевіряє і вирівнює структуру, яку повернула модель, перш ніж віддати її в fid."""
+def _squash(s: str) -> str:
+    return re.sub(r"\s+", " ", str(s or "")).strip().lower()
+
+
+def quote_in_text(quote: str, hypothesis) -> bool:
+    """Цитата справді є в тексті гіпотези (без урахування регістру й пробілів). hypothesis=None — не перевіряємо."""
+    return hypothesis is None or _squash(quote) in _squash(hypothesis)
+
+
+def normalize_graph(data: dict, hypothesis=None):
+    """Перевіряє і вирівнює структуру, яку повернула модель, перш ніж віддати її в fid.
+    hypothesis: текст користувача — тоді source_quote має дослівно в ньому траплятися, інакше INFERRED."""
     warnings = []
     if not isinstance(data, dict):
         raise ValueError("Модель повернула не JSON-об'єкт, а щось інше (наприклад, список).")
@@ -89,6 +99,9 @@ def normalize_graph(data: dict):
         prio = str(r.get("priority", "SHOULD")).upper()
         src = str(r.get("source", "INFERRED")).upper()
         quote = str(r.get("source_quote", "") or "").strip()
+        if src == "USER_STATED" and quote and not quote_in_text(quote, hypothesis):
+            warnings.append(f"{rid}: цитати «{quote}» немає в тексті — вимогу вважаю виведеною моделлю")
+            quote = ""
         if src != "USER_STATED" or not quote:
             src = "INFERRED"  # «сказав користувач» без дослівної цитати не приймаємо
         item = {
@@ -120,6 +133,9 @@ def normalize_graph(data: dict):
         serves = [s for s in (n.get("serves") or []) if s in req_ids]
         nsrc = str(n.get("source", "INFERRED")).upper()
         nquote = str(n.get("source_quote", "") or "").strip()
+        if nsrc == "USER_STATED" and nquote and not quote_in_text(nquote, hypothesis):
+            warnings.append(f"{nid}: цитати «{nquote}» немає в тексті — твердження вважаю виведеним моделлю")
+            nquote = ""
         if nsrc != "USER_STATED" or not nquote:
             nsrc = "INFERRED"  # засіб, якого немає дослівно в тексті, — домисел моделі
         node = {
@@ -138,6 +154,25 @@ def normalize_graph(data: dict):
             node["source_quote"] = nquote
         node["node_hash"] = fid.node_hash(node)   # source не входить у хеш (див. fid.node_content)
         nodes[nid] = node
+
+    # requires: лише рядкові id наявних вузлів, без посилання на себе; цикли розриваємо з попередженням
+    for nid, node in nodes.items():
+        raw_req = node["requires"] if isinstance(node["requires"], list) else []
+        good = []
+        for x in raw_req:
+            x = str(x)
+            if x in nodes and x != nid and x not in good:
+                good.append(x)
+            else:
+                warnings.append(f"{nid}: передумову «{x}» не знайдено серед вузлів — пропущено")
+        node["requires"] = good
+    for nid in list(nodes):
+        for dep in list(nodes[nid]["requires"]):
+            if nid in _ancestors(nodes, dep):
+                nodes[nid]["requires"].remove(dep)
+                warnings.append(f"{nid} ↔ {dep}: циклічна залежність — зв'язок {nid}→{dep} прибрано")
+    for node in nodes.values():
+        node["node_hash"] = fid.node_hash(node)
 
     if not reqs:
         raise ValueError("У тексті не знайдено мети чи обмежень плану (requirements порожній). "
@@ -293,11 +328,45 @@ GOAL = "__plan__"
 ORCH = {"id": "orchestrator", "role": "ORCHESTRATOR", "kind": "SYSTEM"}
 
 
-def p_success(graph: dict, attacks: dict) -> float:
-    """L9: план = noisy-AND усіх вузлів; кожна відкрита атака множить P на (1 - p_attack)."""
-    nodes = {nid: l9.Node(n["q"]) for nid, n in graph.items()}
+def _ancestors(nodes: dict, start: str) -> set:
+    """Усі вузли, від яких (транзитивно) залежить start, включно з ним."""
+    seen, stack = set(), [start]
+    while stack:
+        n = stack.pop()
+        if n in seen or n not in nodes:
+            continue
+        seen.add(n)
+        stack.extend(nodes[n].get("requires", []))
+    return seen
+
+
+def lost_musts(requirements, graph_0: dict, graph: dict) -> list:
+    """MUST-вимоги, які в graph_0 мали вузли-виконавці, а в graph не мають жодного."""
+    if not requirements:
+        return []
+    def serving(g, rid):
+        return [i for i, n in g.items() if rid in n.get("serves", [])]
+    return [r["id"] for r in requirements
+            if r["priority"] == "MUST" and serving(graph_0, r["id"]) and not serving(graph, r["id"])]
+
+
+def p_success(graph: dict, attacks: dict, requirements=None, graph_0=None) -> float:
+    """L9: план = AND усіх вузлів з урахуванням передумов (requires).
+    - атакований вузол: надійність = 1 − p_attack (оцінка Red Team замінює апріорне q, а не множиться на нього:
+      обидві оцінюють ту саму подію «твердження хибне», добуток рахував би ризик двічі);
+    - вузол, чия передумова зникла з графа (DROP), не має опори -> P = 0;
+    - якщо MUST-вимога втратила всі вузли-виконавці, план її вже не досягає -> P = 0."""
+    if graph_0 is not None:
+        if lost_musts(requirements, graph_0, graph):
+            return 0.0
+        if any(dep not in graph for n in graph.values() for dep in n.get("requires", []) if dep in graph_0):
+            return 0.0
+    nodes = {nid: l9.Node(1.0 if attacks.get(nid) is not None else n["q"],
+                          [d for d in n.get("requires", []) if d in graph])
+             for nid, n in graph.items()}
     nodes[GOAL] = l9.Node(1.0, sorted(graph))
-    atks = [l9.Attack(f"attack-{nid}", nid, p) for nid, p in sorted(attacks.items()) if nid in graph]
+    atks = [l9.Attack(f"attack-{nid}", nid, p) for nid, p in sorted(attacks.items())
+            if nid in graph and p is not None]
     return l9.p_success(nodes, GOAL, atks, {a.id: l9.verdict(a) for a in atks})
 
 
@@ -307,30 +376,46 @@ class SieveRun:
     ledger: list
     p_start: float
     p_end: float
-    applied: list      # node_id, до яких застосовано мутацію
+    applied: list          # node_id, до яких застосовано мутацію
+    blocked: dict = None   # node_id -> причина, чому мутацію не застосовано
+    unverified: list = None  # змінені вузли без повторної атаки: ризик лишився як був
+    lost: list = None      # MUST-вимоги без жодного вузла після мутацій
 
 
-def run_sieve(graph_0: dict, attacks: dict, now: str) -> SieveRun:
-    """attacks: {node_id: parse_attack(...)}. Мутація закриває атаку: вузол переписано під реалістичні
-    значення, тож P зростає, а ціну цього (поступку) рахує fidelity."""
+def run_sieve(graph_0: dict, attacks: dict, now: str, reattacks=None, requirements=None) -> SieveRun:
+    """attacks: {node_id: parse_attack(...)}.
+    reattacks: {node_id: parse_attack(...)} — атака на ВЖЕ ЗМІНЕНИЙ вузол. Лише вона може змінити ризик
+    вузла після мутації. Без неї атака лишається відкритою з тим самим p_attack (мутацію ніхто не перевірив).
+    Мутація з помилкою в розрахунках Red Team не застосовується."""
+    reattacks = reattacks or {}
     graph = copy.deepcopy(graph_0)
     open_attacks = {nid: a["p_attack"] for nid, a in attacks.items() if a.get("p_attack") is not None}
-    ledger, applied = [], []
-    p_start = p_success(graph, open_attacks)
+    ledger, applied, blocked, unverified = [], [], {}, []
+    P = lambda: p_success(graph, open_attacks, requirements, graph_0)  # noqa: E731
+    p_start = P()
     for nid in sorted(attacks):
         old = graph.get(nid)
         if old is None:
             continue
-        new = apply_mutation(old, attacks[nid].get("mutation"))
+        atk = attacks[nid]
+        if atk.get("mutation") and atk.get("arithmetic_errors"):
+            blocked[nid] = "у розрахунках атаки є помилки"
+            continue
+        new = apply_mutation(old, atk.get("mutation"))
         if new is old:
             continue
-        before = p_success(graph, open_attacks)
+        before = P()
         if new is None:
             del graph[nid]
+            open_attacks.pop(nid, None)
         else:
             graph[nid] = new
-        open_attacks.pop(nid, None)
-        after = p_success(graph, open_attacks)
+            re_p = (reattacks.get(nid) or {}).get("p_attack")
+            if re_p is not None:
+                open_attacks[nid] = re_p
+            else:
+                unverified.append(nid)
+        after = P()
         payload = {"mutation_type": "REMOVE_SUBTREE" if new is None else "REVISE_NODE",
                    "cause_attack_id": f"attack-{nid}",
                    "nodes_removed": [{"node_id": nid, "node_hash": old["node_hash"]}],
@@ -340,7 +425,21 @@ def run_sieve(graph_0: dict, attacks: dict, now: str) -> SieveRun:
         tm.append_record(ledger, created_at=now, type="MUTATION", epoch=0, graph_version=len(ledger) + 1,
                          apply_status="APPLIED", executor=ORCH, payload=payload)
         applied.append(nid)
-    return SieveRun(graph, ledger, p_start, p_success(graph, open_attacks), applied)
+    return SieveRun(graph, ledger, p_start, P(), applied, blocked, unverified,
+                    lost_musts(requirements, graph_0, graph))
+
+
+def attack_order(graph: dict, requirements: list, limit: int):
+    """Які вузли атакувати при ліміті: спершу ті, що обслуговують MUST, і ті, від яких залежить
+    найбільше інших, потім виведені моделлю, потім з найменшим q. Повертає (атакувати, пропущені)."""
+    musts = {r["id"] for r in requirements if r["priority"] == "MUST"}
+    dependents = {nid: sum(1 for other in graph if other != nid and nid in _ancestors(graph, other))
+                  for nid in graph}
+    ranked = sorted(graph, key=lambda nid: (not (set(graph[nid].get("serves", [])) & musts),
+                                            -dependents[nid],
+                                            graph[nid].get("source") == "USER_STATED",
+                                            graph[nid]["q"], nid))
+    return ranked[:limit], ranked[limit:]
 
 
 def confirm(requirements: list, confirmed_ids) -> list:
@@ -425,6 +524,10 @@ def attack_report(node: dict, attack: dict, run) -> str:
     L += ["", "## Мутація", ""]
     if nid in run.applied:
         L.append("Застосовано: " + describe_mutation(node, run.graph_n.get(nid)))
+        if nid in (run.unverified or []):
+            L.append("Змінений вузол повторно не атаковано: ризик вважається тим самим.")
+    elif nid in (run.blocked or {}):
+        L.append("Не застосовано: " + run.blocked[nid])
     elif attack.get("mutation"):
         L.append("Запропоновано, але нічого не змінює у вузлі — не застосовано.")
     else:

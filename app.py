@@ -7,7 +7,7 @@ import streamlit as st
 from groq import Groq
 
 import truth_seeker_fidelity as fid
-from sieve_pipeline import (attack_prompt, attack_report, classify_prompt, condition_conflicts, confirm,
+from sieve_pipeline import (apply_mutation, attack_order, attack_prompt, attack_report, classify_prompt, condition_conflicts, confirm,
                             conflicts_prompt, describe_mutation, extract_json, judge_verdicts_from, normalize_graph,
                             parse_attack, parse_classification, parse_conflicts, requirement_conflicts, run_sieve)
 
@@ -170,6 +170,8 @@ if btn_run_analysis:
    - "q": апріорна довіра, число від 0.1 до 1.0
    - "source": "USER_STATED", якщо твердження прямо є в тексті, інакше "INFERRED"
    - "source_quote": для USER_STATED — дослівний фрагмент гіпотези
+   - "requires": список node_id тверджень, без яких це твердження не може справдитися (передумови);
+     порожній список, якщо твердження самостійне. Без циклів.
 Твердження беруться ЛИШЕ з тексту. Не додавай засобів, яких людина не називала (курси, сервіси,
 інструменти). Якщо без неявного кроку план не має сенсу, додай його як "INFERRED".
 Поля "text" і "statement" пиши тією самою мовою, що й гіпотеза.
@@ -193,7 +195,7 @@ if btn_run_analysis:
                         ],
                         model=active_model, temperature=0.1, json_mode=True,
                     )
-                    reqs, nodes, warnings = normalize_graph(extract_json(raw))
+                    reqs, nodes, warnings = normalize_graph(extract_json(raw), user_hypothesis)
                     state = {
                         "hypothesis": user_hypothesis,
                         "requirements": reqs,
@@ -226,7 +228,10 @@ if btn_run_analysis:
 
         # КРОК 2: Red Team — структурована атака на кожен вузол
         if state:
-            node_ids = list(state["graph_0"].keys())[: int(max_nodes)]
+            node_ids, skipped = attack_order(state["graph_0"], state["requirements"], int(max_nodes))
+            if skipped:
+                log("warning", f"⚠️ Не атаковано через ліміт вузлів: {', '.join(skipped)}. "
+                               "Їхня довіра — лише апріорна оцінка моделі; збільште ліміт, щоб перевірити.")
             progress = st.progress(0.0, text="⏳ Крок 2/3: Red Team атакує вузли...")
             for i, node_id in enumerate(node_ids, 1):
                 node = state["graph_0"][node_id]
@@ -247,12 +252,39 @@ if btn_run_analysis:
             n_mut = sum(1 for a in state["attacks"].values() if a.get("mutation"))
             log("success", f"✅ Red Team: {len(node_ids)} атак, {n_mut} запропонованих мутацій.")
 
+            # КРОК 2б: повторна атака на змінені вузли — лише вона може знизити ризик після мутації
+            state["reattacks"] = {}
+            changed = []
+            for nid in node_ids:
+                a = state["attacks"][nid]
+                if not a.get("mutation") or a.get("arithmetic_errors"):
+                    continue
+                new = apply_mutation(state["graph_0"][nid], a["mutation"])
+                if new is not None and new is not state["graph_0"][nid]:
+                    changed.append((nid, new))
+            for i, (nid, new) in enumerate(changed, 1):
+                with st.spinner(f"⏳ Перевіряю змінене твердження {nid} ({i}/{len(changed)})..."):
+                    try:
+                        raw_re = call_llm(
+                            [{"role": "system", "content": "Ти суворий Red Team аналітик. Відповідаєш українською і лише JSON-об'єктом."},
+                             {"role": "user", "content": attack_prompt(
+                                 user_hypothesis, state["requirements"], new,
+                                 "Це твердження вже виправлено після попередньої атаки. Оціни, чи воно тепер "
+                                 "реалістичне; mutation постав null.")}],
+                            model=active_model, temperature=temperature, json_mode=True)
+                        state["reattacks"][nid] = parse_attack(raw_re, new)
+                    except Exception as err:
+                        log("warning", f"⚠️ Повторна атака на {nid} не вдалася: {type(err).__name__}")
+            if changed:
+                log("success", f"✅ Повторно перевірено змінених тверджень: {len(state['reattacks'])}/{len(changed)}.")
+
         # КРОК 3: Сито — мутації -> Ledger -> P(успіх) (L9)
         if state:
             with st.spinner("⏳ Крок 3/3: Застосовую мутації і рахую P(успіх)..."):
                 try:
                     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    state["sieve"] = run_sieve(state["graph_0"], state["attacks"], now)
+                    state["sieve"] = run_sieve(state["graph_0"], state["attacks"], now,
+                                               reattacks=state.get("reattacks"), requirements=state["requirements"])
                     log("success", f"✅ Сито: застосовано мутацій — {len(state['sieve'].applied)}.")
                 except Exception as e:
                     state["sieve"] = None
@@ -281,6 +313,10 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
     # Умови мутацій, що суперечать критеріям вимог, — детермінований висновок для судді fidelity
     cond_conflicts = condition_conflicts(state["requirements"], state["graph_0"], run.graph_n)
     verdicts = judge_verdicts_from(cond_conflicts)
+    # Зачеплені мутаціями MUST без вердикту судді: людина-суддя підтверджує, що вимога збережена
+    for rid in req_by_id:
+        if rid not in verdicts and st.session_state.get(f"keep_{rid}"):
+            verdicts[rid] = {"status": "PRESERVED", "quote": "підтверджено користувачем"}
     try:
         probe = fid.fidelity(reqs, state["graph_0"], run.graph_n, run.ledger, judge_verdicts=verdicts)
         approved = {c["concession_id"] for c in probe.concessions if st.session_state.get(f"ok_{c['concession_id']}")}
@@ -293,12 +329,25 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
     st.divider()
     st.subheader("📊 Результати Аналізу")
     gate_val = res.gate["result"]
+    impossible = [c for c in state.get("req_conflicts", []) if c["source"] == "CHECKED"
+                  and req_by_id[c["a"]]["priority"] == req_by_id[c["b"]]["priority"] == "MUST"]
+    for c in impossible:
+        st.error(f"⛔ MUST-вимоги {c['a']} і {c['b']} несумісні: {c['reason']}. Такий план не може виконатися "
+                 "повністю — спершу змініть одну з вимог.")
+    if run.lost:
+        st.error(f"⛔ Після мутацій не лишилося жодного твердження для MUST-вимог: {', '.join(run.lost)}. "
+                 "P(успіх) = 0: план більше не веде до мети.")
     c1, c2, c3 = st.columns(3)
     c1.metric("P(успіх) плану", f"{run.p_end * 100:.1f}%", f"{(run.p_end - run.p_start) * 100:+.1f}% після мутацій")
     c2.metric("Сито Здорового Глузду (Gate)", gate_val)
     c3.metric("Alignment Score", f"{res.alignment_score * 100:.1f}%")
     st.caption(f"P(успіх) до атак з урахуванням відкритих ризиків: {run.p_start * 100:.1f}%. "
                "Оцінки ймовірностей дає LLM (рівень доказів T4) — це орієнтир, а не перевірений факт.")
+    if gate_val != "PASS" and gate_val != "PASS_WITH_CONSENT":
+        st.caption("P(успіх) рахується для плану ПІСЛЯ мутацій. Поки Gate не пройдено, цей план "
+                   "не відповідає вашим вимогам, тож число стосується іншого, послабленого плану.")
+    if run.unverified:
+        st.caption(f"Змінені, але повторно не перевірені вузли: {', '.join(run.unverified)} — ризик лишився як був.")
 
     if gate_val == "FAIL":
         st.error("❌ План відхилено: мутації послаблюють MUST-вимоги, і ви цього не погодили.")
@@ -338,6 +387,17 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
         else:
             note = " (запас, на вимогу не впливає)" if c["effect_on_requirement"] == "NONE" else ""
             st.markdown(f"- {line}{note}")
+
+    # --- Зачеплені MUST без вердикту судді
+    pending = [it["requirement_id"] for it in res.requirements
+               if it.get("judge_pending") and req_by_id[it["requirement_id"]]["priority"] == "MUST"]
+    pending += [rid for rid in req_by_id if st.session_state.get(f"keep_{rid}") and rid not in pending]
+    if pending:
+        st.divider()
+        st.subheader("⚖️ Чи збережено вимоги, які змінили мутації?")
+        st.caption("Сито бачить, що вузли цих вимог змінено, але не може саме вирішити, чи зміст збережено.")
+        for rid in sorted(set(pending)):
+            st.checkbox(f"{rid}: «{req_by_id[rid]['text']}» — після змін вимога досі виконується", key=f"keep_{rid}")
 
     # --- Підтвердження виведених MUST
     inferred = [r for r in state["requirements"] if r["priority"] == "MUST" and r["source"] != "USER_STATED"]
@@ -387,6 +447,12 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
                         st.markdown(f"- {x}")
                 if nid in run.applied:
                     st.warning("Мутація: " + describe_mutation(node, run.graph_n.get(nid)))
+                    ra = state.get("reattacks", {}).get(nid)
+                    if ra and ra.get("p_attack") is not None:
+                        st.caption(f"Повторна атака на змінене твердження: ймовірність хибності {ra['p_attack'] * 100:.0f}%. "
+                                   + (ra.get("analysis") or "")[:400])
+                elif nid in (run.blocked or {}):
+                    st.error("Мутацію не застосовано: " + run.blocked[nid])
                 elif a.get("mutation"):
                     st.caption("Запропонована мутація нічого не змінює у вузлі — не застосовано.")
                 for w in a.get("warnings", []):
