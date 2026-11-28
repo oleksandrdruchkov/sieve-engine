@@ -7,8 +7,9 @@ import streamlit as st
 from groq import Groq
 
 import truth_seeker_fidelity as fid
-from sieve_pipeline import (attack_prompt, attack_report, classify_prompt, confirm, describe_mutation, extract_json,
-                            normalize_graph, parse_attack, parse_classification, run_sieve)
+from sieve_pipeline import (attack_prompt, attack_report, classify_prompt, condition_conflicts, confirm,
+                            conflicts_prompt, describe_mutation, extract_json, judge_verdicts_from, normalize_graph,
+                            parse_attack, parse_classification, parse_conflicts, requirement_conflicts, run_sieve)
 
 st.set_page_config(page_title="Sieve Engine: Workbench", page_icon="⚖️", layout="wide")
 st.title("⚖️ Sieve Engine: Інтерактивний Аудит Гіпотез")
@@ -174,6 +175,9 @@ if btn_run_analysis:
 Поля "text" і "statement" пиши тією самою мовою, що й гіпотеза.
 Якщо твердження має строк (тижні, місяці), винеси його окремою величиною, напр. {"metric": "duration",
 "comparator": "<=", "value": 1, "unit": "months"} — тоді Red Team зможе запропонувати довший строк.
+Кожне обмеження користувача, де це можливо, формулюй числовим критерієм, щоб сито могло його перевірити:
+«без X» → {"metric": "x_months", "comparator": "==", "value": 0, "unit": "months"}.
+Назви метрик — латиницею в snake_case (напр. "english_learning_months").
 Для однієї метрики у вимозі і у вузлах використовуй ОДНАКОВІ "metric", "comparator" і "unit"
 (наприклад, "p99_latency", "<=", "ms"), інакше сито не зможе їх зіставити.
 "requirements" — це МЕТА й обмеження користувача (чого він хоче, строк, бюджет). "nodes" — твердження плану
@@ -203,6 +207,22 @@ if btn_run_analysis:
                     log("error", f"❌ Помилка декомпозиції: {type(e).__name__}: {e}")
                     if raw:
                         log("code", raw[:3000])
+
+        # Несумісні вимоги: детерміновано (інтервали критеріїв) + змістовно (LLM, лише попередження)
+        if state:
+            state["req_conflicts"] = requirement_conflicts(state["requirements"])
+            if len(state["requirements"]) > 1:
+                with st.spinner("⏳ Перевіряю, чи вимоги сумісні між собою..."):
+                    try:
+                        raw_c = call_llm(
+                            [{"role": "system", "content": "Ти аналітик вимог. Тільки валідний JSON."},
+                             {"role": "user", "content": conflicts_prompt(user_hypothesis, state["requirements"])}],
+                            model=active_model, temperature=0.0, json_mode=True)
+                        known = {(c["a"], c["b"]) for c in state["req_conflicts"]}
+                        state["req_conflicts"] += [c for c in parse_conflicts(raw_c, [r["id"] for r in state["requirements"]])
+                                                   if (c["a"], c["b"]) not in known]
+                    except Exception as e:
+                        log("warning", f"⚠️ Не вдалося перевірити сумісність вимог: {type(e).__name__}")
 
         # КРОК 2: Red Team — структурована атака на кожен вузол
         if state:
@@ -258,10 +278,13 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
     # Fidelity перераховується при кожній зміні галочок (це дешево і детерміновано)
     confirmed = [rid for rid in req_by_id if st.session_state.get(f"conf_{rid}")]
     reqs = confirm(state["requirements"], confirmed)
+    # Умови мутацій, що суперечать критеріям вимог, — детермінований висновок для судді fidelity
+    cond_conflicts = condition_conflicts(state["requirements"], state["graph_0"], run.graph_n)
+    verdicts = judge_verdicts_from(cond_conflicts)
     try:
-        probe = fid.fidelity(reqs, state["graph_0"], run.graph_n, run.ledger)
+        probe = fid.fidelity(reqs, state["graph_0"], run.graph_n, run.ledger, judge_verdicts=verdicts)
         approved = {c["concession_id"] for c in probe.concessions if st.session_state.get(f"ok_{c['concession_id']}")}
-        res = fid.fidelity(reqs, state["graph_0"], run.graph_n, run.ledger, approved=approved)
+        res = fid.fidelity(reqs, state["graph_0"], run.graph_n, run.ledger, approved=approved, judge_verdicts=verdicts)
     except Exception as e:
         st.error(f"❌ Помилка в fid.fidelity: {type(e).__name__}: {e}")
         st.code(traceback.format_exc())
@@ -287,6 +310,19 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
         st.success("✅ План пройшов без поступок.")
     for r in res.gate.get("reasons", []):
         st.markdown(f"- **{r.get('rule', '?')}** ({r.get('requirement_id', '')}): {r.get('detail', '')}")
+
+    # --- Конфлікти
+    for c in cond_conflicts:
+        st.error(f"⛔ Мутація у {c['node_id']} суперечить вимозі {c['requirement_id']}: умова «{c['condition']}» "
+                 f"несумісна з «{c['criterion']}». Сито вважає {c['requirement_id']} відкинутою (DROPPED).")
+    rc = state.get("req_conflicts", [])
+    if rc:
+        st.divider()
+        st.subheader("⚠️ Вимоги, що можуть суперечити одна одній")
+        for c in rc:
+            tag = "перевірено застосунком" if c["source"] == "CHECKED" else "оцінка моделі (T4), перевірте самі"
+            ta, tb = req_by_id[c["a"]]["text"], req_by_id[c["b"]]["text"]
+            st.warning(f"**{c['a']}** «{ta}» ↔ **{c['b']}** «{tb}»: {c['reason']} _({tag})_")
 
     # --- Поступки
     st.divider()

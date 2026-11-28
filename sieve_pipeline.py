@@ -10,6 +10,8 @@
     apply_mutation(node, m)  -> вузол | None (вузол відкинуто) | той самий вузол (змін немає)
     run_sieve(...)           -> SieveRun: graph_N, Ledger мутацій, P(успіх) до/після (L9), FidelityResult
     describe_mutation / attack_report : текст мутації і повний звіт атаки (для екрана і файлу)
+    requirement_conflicts / condition_conflicts / judge_verdicts_from : детерміновані конфлікти
+    conflicts_prompt / parse_conflicts : змістовні конфлікти вимог від LLM (лише попередження, T4)
 """
 import copy
 import json
@@ -430,3 +432,101 @@ def attack_report(node: dict, attack: dict, run) -> str:
     if attack.get("warnings"):
         L += ["", "## Попередження", ""] + [f"- {w}" for w in attack["warnings"]]
     return "\n".join(L) + "\n"
+
+
+# ==================== Конфлікти: інтервали значень ====================
+_CMP = {">=": ">=", "≥": ">=", "<=": "<=", "≤": "<=", ">": ">", "<": "<", "==": "==", "=": "=="}
+_COND = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*(>=|<=|≥|≤|==|=|>|<)\s*(-?\d+(?:[.,]\d+)?)")
+INF = float("inf")
+
+
+def _interval(comparator: str, value: float):
+    """(нижня межа, включно?, верхня межа, включно?) для «x comparator value»."""
+    return {">=": (value, True, INF, False), ">": (value, False, INF, False),
+            "<=": (-INF, False, value, True), "<": (-INF, False, value, False),
+            "==": (value, True, value, True)}[comparator]
+
+
+def _disjoint(a, b) -> bool:
+    lo, lo_in = (a[0], a[1]) if (a[0], not a[1]) > (b[0], not b[1]) else (b[0], b[1])
+    hi, hi_in = (a[2], a[3]) if (a[2], a[3]) < (b[2], b[3]) else (b[2], b[3])
+    return lo > hi or (lo == hi and not (lo_in and hi_in))
+
+
+def parse_condition(text: str) -> list:
+    """Вирази «metric op число» в умові: 'english_learning_months > 0' -> [(metric, '>', 0.0)]."""
+    return [(m.lower(), _CMP[op], float(v.replace(",", "."))) for m, op, v in _COND.findall(text or "")]
+
+
+def requirement_conflicts(requirements: list) -> list:
+    """Пари вимог, чиї критерії з тією самою метрикою й одиницею не можуть виконуватися разом."""
+    out, crit = [], [(r["id"], c) for r in requirements for c in r.get("criteria", [])]
+    for i, (ra, ca) in enumerate(crit):
+        for rb, cb in crit[i + 1:]:
+            if ra != rb and (ca["metric"], ca["unit"]) == (cb["metric"], cb["unit"]) and \
+                    _disjoint(_interval(ca["comparator"], ca["value"]), _interval(cb["comparator"], cb["value"])):
+                out.append({"a": ra, "b": rb, "source": "CHECKED",
+                            "reason": f"{_fmt_q(ca)} ({ra}) і {_fmt_q(cb)} ({rb}) не можуть бути одночасно"})
+    return out
+
+
+def condition_conflicts(requirements: list, graph_0: dict, graph_n: dict) -> list:
+    """Нові умови мутацій, які суперечать критерію будь-якої вимоги (одиниці в умовах не пишуть — не звіряємо)."""
+    out = []
+    for nid, new in sorted(graph_n.items()):
+        added = sorted(set(new.get("conditions", [])) - set(graph_0.get(nid, {}).get("conditions", [])))
+        for cond in added:
+            for metric, op, value in parse_condition(cond):
+                for r in requirements:
+                    for c in r.get("criteria", []):
+                        if c["metric"] == metric and _disjoint(_interval(op, value),
+                                                               _interval(c["comparator"], c["value"])):
+                            out.append({"requirement_id": r["id"], "node_id": nid, "condition": cond,
+                                        "criterion": _fmt_q(c)})
+    return out
+
+
+def judge_verdicts_from(conflicts: list) -> dict:
+    """Конфлікт умови з критерієм = вимога не може виконуватися: суддя fidelity ставить DROPPED з цитатою."""
+    out = {}
+    for c in conflicts:
+        out.setdefault(c["requirement_id"], {"status": "DROPPED",
+                                             "quote": f"{c['node_id']}: «{c['condition']}» суперечить «{c['criterion']}»"})
+    return out
+
+
+def conflicts_prompt(hypothesis: str, requirements: list) -> str:
+    reqs = "\n".join(f"- {r['id']} [{r['priority']}] {r['text']}"
+                     + (f" (критерії: {'; '.join(_fmt_q(c) for c in r['criteria'])})" if r.get("criteria") else "")
+                     for r in requirements)
+    return f"""Знайди пари вимог плану, які не можуть виконуватися одночасно або сильно заважають одна одній
+(напр. «посада, де потрібна англійська» і «без вивчення англійської»). Не вигадуй конфліктів:
+якщо їх немає, поверни порожній список. Пиши українською.
+
+<hypothesis>
+{hypothesis}
+</hypothesis>
+
+Вимоги:
+{reqs}
+
+Поверни лише JSON-об'єкт: {{"conflicts": [{{"a": "R1", "b": "R3", "reason": "одне речення"}}]}}"""
+
+
+def parse_conflicts(raw: str, requirement_ids) -> list:
+    """Не кидає винятків; лишає тільки пари з існуючими різними id."""
+    ids = set(requirement_ids)
+    try:
+        items = extract_json(raw).get("conflicts") or []
+    except Exception:
+        return []
+    out, seen = [], set()
+    for it in items if isinstance(items, list) else []:
+        if not isinstance(it, dict):
+            continue
+        a, b = str(it.get("a", "")), str(it.get("b", ""))
+        key = tuple(sorted((a, b)))
+        if a in ids and b in ids and a != b and key not in seen:
+            seen.add(key)
+            out.append({"a": key[0], "b": key[1], "source": "LLM", "reason": str(it.get("reason", "")).strip()})
+    return out

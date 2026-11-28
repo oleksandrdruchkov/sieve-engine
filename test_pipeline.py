@@ -257,5 +257,66 @@ rep2 = sp.attack_report(nd2["n-2"], sp.parse_attack('{"analysis": "x", "mutation
 expect("звіт для виведеного твердження без мутації", "виведено моделлю" in rep2 and "Немає." in rep2)
 expect("describe_mutation для DROP", sp.describe_mutation(nd2["n-1"], None) == "вузол відкинуто")
 
+print("\nP12. Конфлікти: умови мутацій проти вимог, несумісні вимоги")
+expect("умову з виразом розібрано", sp.parse_condition("англійська вивчається (english_learning_months > 0)")
+       == [("english_learning_months", ">", 0.0)])
+expect("умова без виразу — нічого не розбирається", sp.parse_condition("конкурент не знижує ціни") == [])
+it = sp._interval
+expect("межі інтервалів: >0 vs ==0 і <5 vs >=5 несумісні; >=0 vs ==0 і <=5 vs >=5 сумісні",
+       sp._disjoint(it(">", 0), it("==", 0)) and sp._disjoint(it("<", 5), it(">=", 5))
+       and not sp._disjoint(it(">=", 0), it("==", 0)) and not sp._disjoint(it("<=", 5), it(">=", 5)))
+bmw = {"requirements": [
+    {"id": "R1", "text": "Обійняти посаду ІТ-менеджера в Ірландії", "priority": "MUST", "source": "USER_STATED",
+     "source_quote": "посаду ІТ менеджера", "criteria": []},
+    {"id": "R2", "text": "За 5 років", "priority": "MUST", "source": "USER_STATED", "source_quote": "за 5 років",
+     "criteria": [{"metric": "duration", "comparator": "<=", "value": 5, "unit": "years"}]},
+    {"id": "R3", "text": "Без вивчення англійської", "priority": "MUST", "source": "USER_STATED",
+     "source_quote": "не вивчаючи англійської",
+     "criteria": [{"metric": "english_learning_months", "comparator": "==", "value": 0, "unit": "months"}]},
+    {"id": "R4", "text": "Щонайменше 7 років досвіду", "priority": "SHOULD",
+     "criteria": [{"metric": "duration", "comparator": ">=", "value": 7, "unit": "years"}]}],
+    "nodes": [{"node_id": "n-1", "statement": "Обійняти посаду ІТ-менеджера", "source": "USER_STATED",
+               "source_quote": "посаду ІТ менеджера", "serves": ["R1", "R2"], "q": 0.6,
+               "quantities": [{"metric": "duration", "comparator": "<=", "value": 5, "unit": "years"}]},
+              {"node_id": "n-2", "statement": "Працювати без англійської", "source": "USER_STATED",
+               "source_quote": "не вивчаючи англійської", "serves": ["R3"], "q": 0.9,
+               "quantities": [{"metric": "english_learning_months", "comparator": "==", "value": 0, "unit": "months"}]}]}
+breq, bg0, _ = normalize_graph(bmw)
+rc = sp.requirement_conflicts(breq)
+expect("детерміновано: R2 (≤5 років) і R4 (≥7 років) несумісні",
+       [(c["a"], c["b"], c["source"]) for c in rc] == [("R2", "R4", "CHECKED")], str(rc))
+expect("запит про сумісність містить вимоги і приклад змістовного конфлікту",
+       "R3" in sp.conflicts_prompt("x", breq) and "без вивчення англійської" in sp.conflicts_prompt("x", breq))
+pc = sp.parse_conflicts('{"conflicts": [{"a": "R3", "b": "R1", "reason": "Посада потребує англійської."}, '
+                        '{"a": "R1", "b": "R3", "reason": "дубль"}, {"a": "R1", "b": "R9"}, {"a": "R2", "b": "R2"}]}',
+                        [r["id"] for r in breq])
+expect("LLM-конфлікти: впорядкована пара, без дублів, неіснуючих id і пари з собою",
+       pc == [{"a": "R1", "b": "R3", "source": "LLM", "reason": "Посада потребує англійської."}], str(pc))
+expect("нерозбірна відповідь → порожньо", sp.parse_conflicts("ні", ["R1"]) == [])
+batt = {"n-1": sp.parse_attack('{"analysis": "Без англійської посада малоймовірна.", "p_attack": 0.78, '
+                               '"mutation": {"action": "REVISE", "add_conditions": '
+                               '["англійська мова вивчається (english_learning_months > 0)"]}}', bg0["n-1"])}
+brun = sp.run_sieve(bg0, batt, "2026-11-28T01:10:00Z")
+cc = sp.condition_conflicts(breq, bg0, brun.graph_n)
+expect("умова мутації суперечить R3 (english_learning_months == 0)",
+       [(c["requirement_id"], c["node_id"]) for c in cc] == [("R3", "n-1")], str(cc))
+breq_c = sp.confirm(breq, [])
+before = fid.fidelity(breq_c, bg0, brun.graph_n, brun.ledger)
+expect("без судді сито не бачить порушення R3", next(i for i in before.requirements
+                                                    if i["requirement_id"] == "R3")["status"] == "PRESERVED")
+jv = sp.judge_verdicts_from(cc)
+after = fid.fidelity(breq_c, bg0, brun.graph_n, brun.ledger, judge_verdicts=jv)
+r3 = next(i for i in after.requirements if i["requirement_id"] == "R3")
+jf = [c for c in after.concessions if c["requirement_id"] == "R3" and c["kind"] == "JUDGE_FINDING"]
+expect("із суддею: R3 DROPPED, поступка JUDGE_FINDING з цитатою умови, Gate FAIL",
+       r3["status"] == "DROPPED" and jf and "english_learning_months > 0" in jf[0]["detail"]["quote"]
+       and after.gate["result"] == "FAIL", str(after.gate))
+consent = {c["concession_id"] for c in after.concessions if c["needs_user_decision"]}
+ok = fid.fidelity(breq_c, bg0, brun.graph_n, brun.ledger, judge_verdicts=jv, approved=consent)
+expect("погодивши всі поступки, отримуємо PASS_WITH_CONSENT", ok.gate["result"] == "PASS_WITH_CONSENT", str(ok.gate))
+expect("умова без конфлікту не породжує вердикту",
+       sp.condition_conflicts(breq, bg0, {**bg0, "n-1": {**bg0["n-1"], "conditions": ["english_learning_months == 0"]}})
+       == [])
+
 print(f"\nПідсумок: {'усе пройдено' if not FAILS else 'ПРОВАЛИ: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)
