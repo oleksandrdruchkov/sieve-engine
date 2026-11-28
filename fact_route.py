@@ -12,6 +12,7 @@
     parse_evidence(text, cited_urls)                    : джерела, яких справді торкався пошук
     verify_quote(url, quote, fetch)                     : чи є цитата на сторінці
     claim_verdict(evidence)                             : L9-вердикт по кластерах доменів
+    math_expression(text) / math_verdict(m)             : арифметична рівність — рахується, а не шукається
     check_claim(claim, search, fetch)                   : увесь шлях для одного твердження
 """
 import html
@@ -20,10 +21,11 @@ from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 import truth_seeker_l9 as l9
-from sieve_pipeline import _squash, extract_json, quote_in_text
+from sieve_pipeline import _fmt_num, _squash, arithmetic_checks, extract_json, quote_in_text
 
 INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 CLAIM_KINDS = ("FACT", "NORM", "OPINION", "NOT_A_CLAIM")
+MATH = "MATH"   # арифметичну рівність застосунок визначає сам і рахує без пошуку
 KIND_NOTE = {
     "NORM": "норма чи побажання («має», «слід») — це мета, а не факт; перевіряти нічого",
     "OPINION": "оцінка чи думка — істинність не визначається джерелами",
@@ -68,10 +70,12 @@ def parse_claims(raw: str, text: str):
         kind = str(c.get("kind", "")).upper()
         kind = kind if kind in CLAIM_KINDS else "NOT_A_CLAIM"
         stmt = str(c["statement"]).strip()
-        if kind == "FACT" and len(stmt.split()) < 3:
+        quote = str(c.get("source_quote", "") or "").strip()
+        if math_expression(stmt) or math_expression(quote):
+            kind = MATH
+        elif kind == "FACT" and len(stmt.split()) < 3:
             kind = "NOT_A_CLAIM"
             warnings.append(f"c-{i}: «{stmt}» закоротке для твердження — не перевіряю")
-        quote = str(c.get("source_quote", "") or "").strip()
         grounded = bool(quote) and quote_in_text(quote, text)
         if not grounded:
             warnings.append(f"c-{i}: цитати «{quote}» немає в тексті — модель могла приписати це твердження")
@@ -81,6 +85,30 @@ def parse_claims(raw: str, text: str):
     if not out:
         raise ValueError("Модель не виділила жодного твердження.")
     return out, warnings
+
+
+def math_expression(text: str):
+    """Якщо текст — лише арифметична рівність («2+2=5», «10 × 3 = 30.»), повертає її розбір, інакше None."""
+    checks = arithmetic_checks(text)
+    if len(checks) != 1:
+        return None
+    rest = (text or "").replace(checks[0]["expression"], "")
+    return None if re.search(r"\w", rest) else checks[0]
+
+
+def math_verdict(m: dict):
+    """-> (ПІДТВЕРДЖЕНО | СПРОСТОВАНО, пояснення). Точна рівність допускає лише округлення до знаків,
+    які вказано у відповіді; «≈» допускає 5%."""
+    right = re.split(r"[=≈]", m["expression"])[-1]
+    dec = re.search(r"[.,](\d+)\s*$", right.strip())
+    tol = 0.05 * max(abs(m["actual"]), 1e-9) if m["approx"] else 0.5 * 10 ** -(len(dec.group(1)) if dec else 0)
+    if not dec and not m["approx"]:
+        tol = 1e-9 * max(abs(m["actual"]), 1)
+    ok = abs(m["actual"] - m["stated"]) <= tol
+    left = re.split(r"[=≈]", m["expression"])[0].strip()
+    note = (f"обчислено застосунком без пошуку: {left} = {_fmt_num(m['actual'])}"
+            + ("" if ok else f", а не {_fmt_num(m['stated'])}"))
+    return ("ПІДТВЕРДЖЕНО" if ok else "СПРОСТОВАНО"), note
 
 
 # ==================== 2. Пошук джерел ====================
@@ -221,6 +249,10 @@ class ClaimCheck:
 
 def check_claim(claim: dict, search, fetch) -> ClaimCheck:
     """search(prompt) -> сирий JSON Interactions API; fetch(url) -> (final_url, html)."""
+    if claim["kind"] == MATH:
+        m = math_expression(claim["statement"]) or math_expression(claim.get("source_quote", ""))
+        verdict, note = math_verdict(m)
+        return ClaimCheck(claim, verdict, None, [], [note])
     if claim["kind"] != "FACT":
         return ClaimCheck(claim, "НЕ ПЕРЕВІРЯЄТЬСЯ", None, [], [KIND_NOTE[claim["kind"]]])
     text, cited = parse_search(search(evidence_prompt(claim)))

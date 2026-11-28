@@ -271,14 +271,23 @@ if btn_run_analysis:
                     for i, c in enumerate(claims, 1):
                         if c["kind"] == "FACT" and c["claim_id"] not in to_check:
                             continue
-                        with st.spinner(f"⏳ Шукаю джерела: {c['claim_id']} ({i}/{len(claims)})..."):
+                        what = "Рахую" if c["kind"] == fr.MATH else "Шукаю джерела"
+                        with st.spinner(f"⏳ {what}: {c['claim_id']} ({i}/{len(claims)})..."):
                             try:
                                 checks.append(fr.check_claim(
                                     c, lambda prompt: fr.gemini_search(KEYS["gemini"], search_model, prompt), fr.http_fetch))
                             except Exception as e:
                                 checks.append(fr.ClaimCheck(c, "ПОМИЛКА ПОШУКУ", None, [], [f"{type(e).__name__}: {e}"]))
                     st.session_state.fact_state = {"claims": claims, "checks": checks, "model": search_model}
-                    log("success", f"✅ Тверджень: {len(claims)}, з них перевірено фактів: {len(to_check)}.")
+                    n_math = sum(c["kind"] == fr.MATH for c in claims)
+                    n_checked = len(to_check) + n_math
+                    summary = (f"Тверджень: {len(claims)}, перевірено: {n_checked}"
+                               + (f" (з них обчислено: {n_math})" if n_math else "") + ".")
+                    if n_checked:
+                        log("success", f"✅ {summary}")
+                    else:
+                        log("warning", f"⚠️ {summary} Немає жодного твердження, яке можна перевірити джерелами "
+                                       "чи обчисленням — див. попередження вище.")
                 except Exception as e:
                     log("error", f"❌ Помилка гілки фактів: {type(e).__name__}: {e}")
                     if raw_cl:
@@ -426,11 +435,13 @@ if facts_state:
         c = chk.claim
         p = f" · P(хибне) {chk.p_false * 100:.0f}%" if chk.p_false is not None else ""
         with st.expander(f"{icon.get(chk.verdict, '')} {c['claim_id']}: {c['statement']} — {chk.verdict}{p}",
-                         expanded=c["kind"] == "FACT"):
+                         expanded=c["kind"] in ("FACT", fr.MATH)):
             if not c["quote_in_text"]:
                 st.caption("🔎 Цього формулювання немає у вашому тексті — перевірте, чи модель правильно його зрозуміла.")
             for w in chk.warnings:
                 st.caption(f"ℹ️ {w}")
+            if c["kind"] == fr.MATH:
+                st.caption("🧮 Арифметика: результат обчислено застосунком (детерміновано), джерела не потрібні.")
             if c["kind"] == "FACT" and not chk.evidence and chk.verdict != "ПОМИЛКА ПОШУКУ":
                 st.write("Джерел, які пройшли перевірку, немає.")
             for e in chk.evidence:
