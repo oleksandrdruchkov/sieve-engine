@@ -11,6 +11,9 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import truth_seeker_fidelity as fid  # noqa: E402
+import sieve_pipeline as sp  # noqa: E402
+import truth_seeker_materialize as tm  # noqa: E402
+from schema_check import check, ref  # noqa: E402
 from sieve_pipeline import extract_json, normalize_graph  # noqa: E402
 
 FAILS = []
@@ -20,6 +23,9 @@ def expect(name, cond, detail=""):
     print(("   ✓ " if cond else "   ✗ ") + name + (f"   [{detail}]" if detail else ""))
     if not cond:
         FAILS.append(name)
+
+
+def near(a, b, tol=1e-6): return abs(a - b) <= tol
 
 
 def raises(fn, exc):
@@ -108,6 +114,76 @@ calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.f
 params = inspect.signature(fid.fidelity).parameters
 bad = [k.arg for c in calls for k in c.keywords if k.arg not in params]
 expect("виклик знайдено і всі keyword-аргументи існують у сигнатурі", bool(calls) and not bad, str(bad))
+
+print("\nP6. Запит Red Team містить контекст і правила")
+prompt = sp.attack_prompt("Кав'ярня біля DART, 300 клієнтів", reqs, nodes["n-1"], "перевір цифри")
+expect("є гіпотеза, id усіх вимог, вузол і фокус",
+       "Кав'ярня біля DART" in prompt and all(r["id"] in prompt for r in reqs)
+       and "n-1" in prompt and "перевір цифри" in prompt)
+expect("вимагає української і забороняє вигадані джерела", "українською" in prompt and "Не вигадуй" in prompt)
+
+print("\nP7. Розбір відповіді Red Team")
+node = nodes["n-1"]
+a1 = sp.parse_attack('{"analysis": "Забагато.", "assumptions": ["конверсія 3% — порахувати біля входу"], '
+                     '"p_attack": 0.99, "mutation": {"action": "REVISE", "quantities": ['
+                     '{"metric": "p99_latency", "comparator": "<=", "value": "45ms", "unit": "мс"}, '
+                     '{"metric": "cost", "comparator": "<=", "value": 1, "unit": "usd"}], '
+                     '"add_conditions": ["лише без піку"]}}', node)
+expect("p_attack обмежено 0.95 (LLM-оцінка T4 не може підтвердити атаку)", a1["p_attack"] == 0.95)
+expect("значення мутації нормалізовано (45 ms) і чужу метрику відкинуто з попередженням",
+       a1["mutation"]["quantities"] == [{"metric": "p99_latency", "comparator": "<=", "value": 45.0, "unit": "ms"}]
+       and any("cost" in w for w in a1["warnings"]), str(a1))
+a2 = sp.parse_attack("Просто текст без JSON", node)
+expect("не JSON → текст зберігається, мутації немає, винятку немає",
+       a2["analysis"] == "Просто текст без JSON" and a2["mutation"] is None and a2["warnings"])
+expect("DROP розпізнано", sp.parse_attack('{"analysis": "x", "mutation": {"action": "drop"}}', node)["mutation"]
+       == {"action": "DROP"})
+
+print("\nP8. Застосування мутації")
+m_new = sp.apply_mutation(node, a1["mutation"])
+expect("новий вузол: нове значення, нова умова, новий node_hash, оригінал не змінено",
+       m_new["quantities"][0]["value"] == 45.0 and m_new["conditions"] == ["лише без піку"]
+       and m_new["node_hash"] == fid.node_hash(m_new) and node["quantities"][0]["value"] == 40.0)
+same = sp.apply_mutation(node, {"action": "REVISE", "quantities": [dict(node["quantities"][0])],
+                                "add_conditions": [], "remove_scope": []})
+expect("мутація без змін повертає той самий вузол", same is node)
+expect("DROP → None", sp.apply_mutation(node, {"action": "DROP"}) is None)
+
+print("\nP9. Сито: мутації -> Ledger -> L9 -> Fidelity")
+attacks = {"n-1": sp.parse_attack('{"analysis": "Під навантаженням p99 вища.", "p_attack": 0.6, "mutation": '
+                                  '{"action": "REVISE", "quantities": [{"metric": "p99_latency", '
+                                  '"comparator": "<=", "value": 80, "unit": "ms"}]}}', nodes["n-1"]),
+           "n-2": sp.parse_attack('{"analysis": "Ризик є, але мутації немає.", "p_attack": 0.3, "mutation": null}',
+                                  nodes["n-2"])}
+run = sp.run_sieve(nodes, attacks, "2026-11-28T00:00:00Z")
+expect("застосовано одну мутацію, graph_0 незмінний",
+       run.applied == ["n-1"] and nodes["n-1"]["quantities"][0]["value"] == 40.0
+       and run.graph_n["n-1"]["quantities"][0]["value"] == 80.0)
+q = nodes["n-1"]["q"] * nodes["n-2"]["q"]
+expect("P(успіх) до = Πq·(1−0.6)(1−0.3), після = Πq·(1−0.3)",
+       near(run.p_start, q * 0.4 * 0.7) and near(run.p_end, q * 0.7), f"{run.p_start:.4f} → {run.p_end:.4f}")
+expect("Ledger цілий і валідний за схемою",
+       not tm.verify_chain(run.ledger) and all(not check(r, ref("LedgerRecord")) for r in run.ledger),
+       "; ".join(e for r in run.ledger for e in check(r, ref("LedgerRecord"))))
+r_ok = sp.confirm(reqs, ["R2"])
+res = fid.fidelity(r_ok, nodes, run.graph_n, run.ledger)
+c = [x for x in res.concessions if x["requirement_id"] == "R1"]
+expect("R1 (p99 ≤ 50): поступка 40 → 80 мс, WEAKENED, приписана мутації, ΔP = P_end − P_start",
+       len(c) == 1 and c[0]["kind"] == "RELAXED_THRESHOLD" and c[0]["detail"]["to"] == 80
+       and c[0]["caused_by"]["mutation_record_ids"] == [run.ledger[0]["record_id"]]
+       and near(c[0]["delta_p"], run.p_end - run.p_start), str(c))
+expect("без згоди → FAIL (MUST_WEAKENED)", res.gate["result"] == "FAIL"
+       and ("MUST_WEAKENED", "R1") in [(x["rule"], x.get("requirement_id")) for x in res.gate["reasons"]])
+res2 = fid.fidelity(r_ok, nodes, run.graph_n, run.ledger, approved={c[0]["concession_id"]})
+expect("зі згодою на поступку і підтвердженою R2 → PASS_WITH_CONSENT", res2.gate["result"] == "PASS_WITH_CONSENT",
+       str(res2.gate))
+expect("confirm не змінює оригінальні вимоги", not R["R2"]["confirmed_by_user"])
+drop = sp.run_sieve(nodes, {"n-2": sp.parse_attack('{"analysis": "x", "p_attack": 0.5, "mutation": {"action": "DROP"}}',
+                                                    nodes["n-2"])}, "2026-11-28T00:00:00Z")
+rd = fid.fidelity(r_ok, nodes, drop.graph_n, drop.ledger)
+expect("DROP вузла, що єдиний обслуговує R2 → DROPPED_REQUIREMENT, запис REMOVE_SUBTREE",
+       "n-2" not in drop.graph_n and drop.ledger[0]["payload"]["mutation_type"] == "REMOVE_SUBTREE"
+       and any(x["kind"] == "DROPPED_REQUIREMENT" for x in rd.concessions))
 
 print(f"\nПідсумок: {'усе пройдено' if not FAILS else 'ПРОВАЛИ: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)

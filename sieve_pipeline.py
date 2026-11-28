@@ -3,11 +3,19 @@
 
     extract_json(raw_text)   -> dict   : JSON-об'єкт з відповіді LLM (<think>, огорожі, текст навколо)
     normalize_graph(data)    -> (requirements, nodes, warnings) у форматі truth_seeker_fidelity
+    attack_prompt(...)       -> str    : запит Red Team з гіпотезою, вимогами і вузлом
+    parse_attack(raw, node)  -> dict   : аналіз, припущення, p_attack, мутація
+    apply_mutation(node, m)  -> вузол | None (вузол відкинуто) | той самий вузол (змін немає)
+    run_sieve(...)           -> SieveRun: graph_N, Ledger мутацій, P(успіх) до/після (L9), FidelityResult
 """
+import copy
 import json
 import re
+from dataclasses import dataclass
 
 import truth_seeker_fidelity as fid
+import truth_seeker_l9 as l9
+import truth_seeker_materialize as tm
 
 
 def extract_json(raw_text: str):
@@ -124,3 +132,161 @@ def normalize_graph(data: dict):
     if not nodes:
         raise ValueError("Модель не виділила жодного вузла (nodes порожній).")
     return reqs, nodes, warnings
+
+
+# ==================== Red Team: запит і розбір відповіді ====================
+def _fmt_q(q):
+    return f"{q['metric']} {q['comparator']} {q['value']:g} {q['unit']}".strip()
+
+
+def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = "") -> str:
+    reqs = "\n".join(
+        f"- {r['id']} [{r['priority']}] {r['text']}"
+        + (f" (критерії: {'; '.join(_fmt_q(c) for c in r['criteria'])})" if r.get("criteria") else "")
+        for r in requirements)
+    qs = "; ".join(_fmt_q(q) for q in node.get("quantities", [])) or "немає"
+    serves = ", ".join(node.get("serves", [])) or "жодній"
+    return f"""Ти — Red Team аналітик. Атакуєш ОДНЕ твердження плану.
+
+<hypothesis>
+{hypothesis}
+</hypothesis>
+
+Вимоги плану (посилайся лише на ці id):
+{reqs}
+
+Твердження {node['node_id']}: "{node['statement']}"
+Кількісні параметри: {qs}
+Обслуговує вимоги: {serves}
+
+Правила:
+1. Пиши українською.
+2. Спирайся лише на числа з гіпотези і вимог. Не вигадуй досліджень, статистики чи джерел.
+   Будь-яку власну оцінку познач як припущення і поясни, як її перевірити.
+3. Якщо твердження варто послабити, запропонуй мутацію: нові значення ТИХ САМИХ метрик
+   (те саме "metric", "comparator", "unit"), або нові умови, або відкинути вузол.
+{('Фокус атаки: ' + focus.strip()) if focus.strip() else ''}
+
+Поверни лише JSON-об'єкт:
+{{"analysis": "2-3 абзаци: вада і яку вимогу вона зачіпає",
+  "assumptions": ["припущення 1 — як перевірити", "..."],
+  "p_attack": число 0..1 — ймовірність, що твердження в нинішньому вигляді хибне,
+  "mutation": null або {{"action": "REVISE" або "DROP",
+               "quantities": [{{"metric": "...", "comparator": "...", "value": число, "unit": "..."}}],
+               "add_conditions": ["умова, за якої твердження справджується"],
+               "remove_scope": ["тег обсягу, який більше не покривається"]}}}}"""
+
+
+def parse_attack(raw: str, node: dict) -> dict:
+    """Відповідь Red Team -> {analysis, assumptions, p_attack, mutation, warnings}. Не кидає винятків."""
+    warnings = []
+    try:
+        data = extract_json(raw)
+    except Exception:
+        text = re.sub(r"<think>[\s\S]*?</think>", "", raw or "").strip()
+        return {"analysis": text, "assumptions": [], "p_attack": None, "mutation": None,
+                "warnings": ["відповідь не JSON — показано як текст, мутації немає"]}
+    try:
+        p = float(data.get("p_attack"))
+        p = min(0.95, max(0.05, p))        # LLM-оцінка (T4): не даємо їй закрити чи підтвердити атаку
+    except (TypeError, ValueError):
+        p = None
+    mut = data.get("mutation")
+    clean = None
+    if isinstance(mut, dict):
+        action = str(mut.get("action", "REVISE")).upper()
+        if action == "DROP":
+            clean = {"action": "DROP"}
+        else:
+            known = {(q["metric"], q["comparator"], q["unit"]) for q in node.get("quantities", [])}
+            qs = []
+            for q in normalize_quantities(mut.get("quantities"), warnings, node["node_id"]):
+                if (q["metric"], q["comparator"], q["unit"]) in known:
+                    qs.append(q)
+                else:
+                    warnings.append(f"метрику «{q['metric']} {q['comparator']} {q['unit']}» у вузлі не знайдено — пропущено")
+            clean = {"action": "REVISE", "quantities": qs,
+                     "add_conditions": [str(x).strip() for x in mut.get("add_conditions") or [] if str(x).strip()],
+                     "remove_scope": [str(x).strip() for x in mut.get("remove_scope") or [] if str(x).strip()]}
+    return {"analysis": str(data.get("analysis", "")).strip(),
+            "assumptions": [str(x).strip() for x in data.get("assumptions") or [] if str(x).strip()],
+            "p_attack": p, "mutation": clean, "warnings": warnings}
+
+
+def apply_mutation(node: dict, mutation):
+    """Повертає новий вузол (з перерахованим node_hash), None для DROP, або той самий вузол, якщо змін немає."""
+    if not mutation:
+        return node
+    if mutation["action"] == "DROP":
+        return None
+    new = copy.deepcopy(node)
+    repl = {(q["metric"], q["comparator"], q["unit"]): q["value"] for q in mutation.get("quantities", [])}
+    for q in new["quantities"]:
+        key = (q["metric"], q["comparator"], q["unit"])
+        if key in repl:
+            q["value"] = repl[key]
+    new["conditions"] = sorted(set(new.get("conditions", [])) | set(mutation.get("add_conditions", [])))
+    new["scope"] = [x for x in new.get("scope", []) if x not in set(mutation.get("remove_scope", []))]
+    new["node_hash"] = fid.node_hash(new)
+    return node if new["node_hash"] == node["node_hash"] else new
+
+
+# ==================== Сито: мутації -> Ledger -> L9 -> Fidelity ====================
+GOAL = "__plan__"
+ORCH = {"id": "orchestrator", "role": "ORCHESTRATOR", "kind": "SYSTEM"}
+
+
+def p_success(graph: dict, attacks: dict) -> float:
+    """L9: план = noisy-AND усіх вузлів; кожна відкрита атака множить P на (1 - p_attack)."""
+    nodes = {nid: l9.Node(n["q"]) for nid, n in graph.items()}
+    nodes[GOAL] = l9.Node(1.0, sorted(graph))
+    atks = [l9.Attack(f"attack-{nid}", nid, p) for nid, p in sorted(attacks.items()) if nid in graph]
+    return l9.p_success(nodes, GOAL, atks, {a.id: l9.verdict(a) for a in atks})
+
+
+@dataclass
+class SieveRun:
+    graph_n: dict
+    ledger: list
+    p_start: float
+    p_end: float
+    applied: list      # node_id, до яких застосовано мутацію
+
+
+def run_sieve(graph_0: dict, attacks: dict, now: str) -> SieveRun:
+    """attacks: {node_id: parse_attack(...)}. Мутація закриває атаку: вузол переписано під реалістичні
+    значення, тож P зростає, а ціну цього (поступку) рахує fidelity."""
+    graph = copy.deepcopy(graph_0)
+    open_attacks = {nid: a["p_attack"] for nid, a in attacks.items() if a.get("p_attack") is not None}
+    ledger, applied = [], []
+    p_start = p_success(graph, open_attacks)
+    for nid in sorted(attacks):
+        old = graph.get(nid)
+        if old is None:
+            continue
+        new = apply_mutation(old, attacks[nid].get("mutation"))
+        if new is old:
+            continue
+        before = p_success(graph, open_attacks)
+        if new is None:
+            del graph[nid]
+        else:
+            graph[nid] = new
+        open_attacks.pop(nid, None)
+        after = p_success(graph, open_attacks)
+        payload = {"mutation_type": "REMOVE_SUBTREE" if new is None else "REVISE_NODE",
+                   "cause_attack_id": f"attack-{nid}",
+                   "nodes_removed": [{"node_id": nid, "node_hash": old["node_hash"]}],
+                   "delta_confidence": {"before": round(before, 6), "after": round(after, 6)}}
+        if new is not None:
+            payload["nodes_added"] = [{"node_id": nid, "node_hash": new["node_hash"]}]
+        tm.append_record(ledger, created_at=now, type="MUTATION", epoch=0, graph_version=len(ledger) + 1,
+                         apply_status="APPLIED", executor=ORCH, payload=payload)
+        applied.append(nid)
+    return SieveRun(graph, ledger, p_start, p_success(graph, open_attacks), applied)
+
+
+def confirm(requirements: list, confirmed_ids) -> list:
+    """Копія вимог, де вибрані користувачем позначено confirmed_by_user=True."""
+    ids = set(confirmed_ids)
+    return [dict(r, confirmed_by_user=r["confirmed_by_user"] or r["id"] in ids) for r in requirements]
