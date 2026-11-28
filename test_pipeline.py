@@ -202,5 +202,24 @@ expect("DROP вузла, що єдиний обслуговує R2 → DROPPED_R
        "n-2" not in drop.graph_n and drop.ledger[0]["payload"]["mutation_type"] == "REMOVE_SUBTREE"
        and any(x["kind"] == "DROPPED_REQUIREMENT" for x in rd.concessions))
 
+print("\nP10. Фільтр типу запиту: план чи питання")
+cp = sp.classify_prompt("Чи перетнуться паралельні прямі?")
+expect("запит містить текст у тегах і всі чотири типи",
+       "<input>\nЧи перетнуться паралельні прямі?\n</input>" in cp and all(k in cp for k in sp.INPUT_KINDS))
+q_ = sp.parse_classification('{"kind": "question", "reason": "Це питання без мети.", '
+                             '"reformulation": "Хочу довести, що паралельні прямі не перетинаються."}')
+expect("QUESTION розпізнано, переформулювання збережено",
+       q_["kind"] == "QUESTION" and q_["reformulation"].startswith("Хочу довести") and not q_["unclassified"])
+expect("для PLAN переформулювання не потрібне",
+       sp.parse_classification('{"kind": "PLAN", "reason": "є мета", "reformulation": "щось"}')["reformulation"] == "")
+for bad_raw in ("не JSON", '{"kind": "MAYBE"}', ""):
+    r_ = sp.parse_classification(bad_raw)
+    expect(f"нерозбірна відповідь {bad_raw!r} → PLAN з позначкою unclassified (аналіз не блокується)",
+           r_["kind"] == "PLAN" and r_["unclassified"])
+try:
+    normalize_graph({"requirements": [], "nodes": [{"statement": "x"}]})
+except ValueError as e:
+    expect("текст помилки підказує сформулювати мету", "сформулюйте, чого хочете досягти" in str(e), str(e))
+
 print(f"\nПідсумок: {'усе пройдено' if not FAILS else 'ПРОВАЛИ: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)
