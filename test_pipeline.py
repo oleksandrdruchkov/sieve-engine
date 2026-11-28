@@ -501,5 +501,68 @@ pr16 = sp.attack_prompt("x", sreq, sg["n-7"])
 expect("правило: стратегію обирає користувач; без «гарантовано» без розрахунку",
        "не твоя роль" in pr16 and '"choice": true' in pr16 and "«гарантовано»" in pr16)
 
+print("\nP17. Звіт атаки n-3 (бухгалтери бояться): узгодженість, факти, вимога, альтернативи")
+fear = {"node_id": "n-3", "source": "USER_STATED", "kind": "CLAIM", "statement": "Бухгалтери бояться пробувати",
+        "quantities": [{"metric": "accountant_fear", "comparator": ">", "value": 0.0, "unit": "level"}],
+        "serves": ["R3"], "q": 0.5, "scope": [], "conditions": [], "requires": []}
+fear["node_hash"] = fid.node_hash(fear)
+pr17 = sp.attack_prompt("x", [{"id": "R3", "priority": "MUST", "text": "без страху", "criteria": []}], fear)
+expect("запит просить node_role, claim_holds, facts з basis, requirement_issue і alternatives",
+       all(k in pr17 for k in ('"node_role"', '"claim_holds"', '"basis"', '"requirement_issue"', '"alternatives"')))
+expect("p_attack у запиті — ризик для плану, без суперечливого «ймовірність, що твердження хибне»",
+       "ризик, що план через цей вузол не спрацює" in pr17 and "що твердження в нинішньому вигляді хибне" not in pr17)
+
+ok17 = sp.parse_attack('{"analysis": "Страх реальний.", "node_role": "OBSTACLE", "claim_holds": "TRUE", '
+                       '"p_attack": 0.85, "mutation": null}', fear, ["R3"])
+expect("перешкода правдива + високий ризик (як у n-3) — узгоджено", ok17["stance_conflict"] == "", str(ok17))
+bad17 = sp.parse_attack('{"analysis": "Страх реальний.", "node_role": "PREMISE", "claim_holds": "TRUE", '
+                        '"p_attack": 0.85, "mutation": {"action": "DROP"}}', fear, ["R3"])
+expect("опора правдива + ризик 85% — суперечність з поясненням і попередженням",
+       "низьким" in bad17["stance_conflict"] and "85%" in bad17["stance_conflict"]
+       and bad17["stance_conflict"] in bad17["warnings"])
+expect("UNCLEAR і зона 0.4–0.6 не вважаються суперечністю",
+       sp.stance_conflict("PREMISE", "UNCLEAR", 0.9) == "" and sp.stance_conflict("PREMISE", "TRUE", 0.55) == "")
+run17 = sp.run_sieve({"n-3": fear}, {"n-3": bad17}, "2026-11-28T20:00:00Z")
+expect("мутацію з неузгодженої атаки заблоковано", run17.applied == [] and "n-3" in run17.blocked
+       and "суперечить" in run17.blocked["n-3"])
+
+full = sp.parse_attack(json.dumps({
+    "analysis": "Страх реальний.", "node_role": "OBSTACLE", "claim_holds": "TRUE", "p_attack": 0.8,
+    "facts": [{"text": "Обов'язок вести облік — на платникові податків",
+               "basis": "Taxes Consolidation Act 1997, s.886"},
+              {"text": "Бухгалтер ризикує ліцензією через помилки клієнта", "basis": ""},
+              "PI-страхування дорожче 500 €"],
+    "assumptions": ["причина страху — відповідальність, а не дані — опитати 5 бухгалтерів"],
+    "requirement_issue": {"requirement_id": "R3", "issue": "«страх == 0» недосяжний; краще ≥ 2 з 5 згодні на пілот"},
+    "alternatives": ["інструмент внутрішнього контролю власника, без ролі бухгалтера-верифікатора"],
+    "mutation": None}, ensure_ascii=False), fear, ["R3"])
+expect("факт із basis лишається фактом, два без basis — у припущеннях з позначкою",
+       [f["basis"] for f in full["facts"]] == ["Taxes Consolidation Act 1997, s.886"]
+       and len(full["assumptions"]) == 3 and sum("джерела немає" in x for x in full["assumptions"]) == 2
+       and any("перенесено в припущення: 2" in w for w in full["warnings"]), str(full))
+expect("зауваження до вимоги і альтернативи розібрано",
+       full["requirement_issue"]["requirement_id"] == "R3" and len(full["alternatives"]) == 1)
+expect("зауваження до неіснуючої вимоги відкинуто з попередженням",
+       sp.parse_attack('{"analysis": "x", "requirement_issue": {"requirement_id": "R9", "issue": "y"}}',
+                       fear, ["R3"])["requirement_issue"] is None)
+rep17 = sp.attack_report(fear, full, sp.run_sieve({"n-3": fear}, {"n-3": full}, "2026-11-28T20:00:00Z"))
+expect("звіт: ризик для плану, роль, факти з джерелом, зауваження до R3, інші способи",
+       all(x in rep17 for x in ("Ризик для плану через цей вузол", "перешкода", "правдиве",
+                                "## Факти, на які спирається аналіз", "s.886", "## Зауваження до вимоги R3",
+                                "## Інші способи (рішення за вами)"))
+       and "що твердження хибне" not in rep17, rep17)
+rep17b = sp.attack_report(fear, bad17, run17)
+expect("звіт показує неузгодженість", "**⚠️ Неузгоджено:**" in rep17b)
+old17 = sp.parse_attack('{"analysis": "x", "p_attack": 0.5}', fear)
+expect("стара відповідь без нових полів розбирається як раніше",
+       old17["p_attack"] == 0.5 and old17["node_role"] is None and old17["facts"] == []
+       and old17["stance_conflict"] == "")
+
+_, _, w17 = normalize_graph({"requirements": [{"id": "R3", "text": "без страху", "priority": "MUST",
+                                               "criteria": [{"metric": "accountant_fear", "comparator": "==",
+                                                             "value": 0, "unit": "level"}]}],
+                             "nodes": [{"node_id": "n-1", "statement": "x", "serves": ["R3"]}]})
+expect("критерій у «level» позначено як невимірюваний", any("неможливо виміряти" in w for w in w17), str(w17))
+
 print(f"\nПідсумок: {'усе пройдено' if not FAILS else 'ПРОВАЛИ: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)
