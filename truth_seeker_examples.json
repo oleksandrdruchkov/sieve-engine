@@ -1,0 +1,480 @@
+{
+  "_note": "Ілюстративні дані. Зміст кроків відповідає сценарію 4 з truth_seeker_l9.py (prior 0.20, LLM LR 0.5 + первинне джерело LR 0.1 -> REFUTED). v1.1: ROUTING містить target і damage; додано AGGREGATE після VERDICT і graph_v13 (демо-граф L9). Перебудовано з v1.0 кодом truth_seeker_materialize; node_hash вузлів A, C, G умовні.",
+  "tasks": [
+    {
+      "schema_version": "1.0",
+      "task_id": "task-0042",
+      "idempotency_key": "3e1f0d9731aec13706f0d9c1c9867bd7fa2c37bdd467f451044f187bf719a4ea",
+      "kind": "VERIFY",
+      "status": "RUNNING",
+      "epoch": 3,
+      "trace_id": "trace-77",
+      "snapshot": {
+        "graph_version": 12,
+        "graph_hash": "205ecb025bb4a450995eaccb08af0f7325a4a2d5da099a064fbb19213959c776"
+      },
+      "target": {
+        "node_id": "node-B",
+        "node_hash": "b51cda8047739cdfd8140ac131d0383d0480c81de6ae0b5edb4f6924cf5f91b3"
+      },
+      "attack_id": "attack-X",
+      "method": {
+        "tier": "T1",
+        "tool": "registry-lookup",
+        "tool_version": "2.3.1"
+      },
+      "predictions": [
+        {
+          "id": "pred-1",
+          "statement": "Якщо атака X істинна, медіанний термін розгляду заявок > 6 міс.",
+          "if_attack_true": "медіана за останні 8 кварталів > 180 днів",
+          "if_attack_false": "медіана <= 90 днів",
+          "decision_rule": "між 90 і 180 днів: NEUTRAL, LR = 1"
+        }
+      ],
+      "predictions_registered_at": "2026-09-21T09:05:00Z",
+      "predictions_hash": "978fcb7cf25ecf5c6cd33296c45cb352b51f26cbebe00959a0aca0472f1160ca",
+      "priority": {
+        "score": 0.37,
+        "components": {
+          "el": 0.9,
+          "p_a": 0.2,
+          "info_gain": 0.8,
+          "cost": 0.39
+        },
+        "enqueued_at": "2026-09-21T09:04:00Z",
+        "aging_boost": 0.02
+      },
+      "budget": {
+        "reserved": {
+          "tokens": 20000,
+          "usd": 0.4,
+          "wall_ms": 120000
+        },
+        "deadline": "2026-09-21T09:30:00Z",
+        "max_retries": 2
+      },
+      "attempt": 1,
+      "subscribers": [
+        "attack-X2"
+      ],
+      "isolation": {
+        "visible_context": "TASK_INPUT_ONLY",
+        "forbid_peer_outputs": true,
+        "executor_must_differ_from": [
+          "red-team-1"
+        ]
+      },
+      "assigned_executor": "verifier-7"
+    },
+    {
+      "schema_version": "1.0",
+      "task_id": "task-0031",
+      "idempotency_key": "523b74e798cf89759ee884b12279aa62310ae1d7e59fec7156501a3d899de580",
+      "kind": "ATTACK",
+      "status": "DONE",
+      "epoch": 3,
+      "snapshot": {
+        "graph_version": 12,
+        "graph_hash": "205ecb025bb4a450995eaccb08af0f7325a4a2d5da099a064fbb19213959c776"
+      },
+      "target": {
+        "node_id": "node-B",
+        "node_hash": "b51cda8047739cdfd8140ac131d0383d0480c81de6ae0b5edb4f6924cf5f91b3"
+      },
+      "priority": {
+        "score": 0.5,
+        "enqueued_at": "2026-09-21T09:00:00Z"
+      },
+      "budget": {
+        "reserved": {
+          "tokens": 8000
+        },
+        "deadline": "2026-09-21T09:10:00Z"
+      },
+      "attempt": 1,
+      "isolation": {
+        "visible_context": "SNAPSHOT_ONLY",
+        "forbid_peer_outputs": true
+      }
+    }
+  ],
+  "graph_v13": {
+    "goal": "node-G",
+    "nodes": {
+      "node-A": {
+        "statement": "Передумова A (потребує C)",
+        "q": 0.85,
+        "requires": [
+          "node-C"
+        ],
+        "node_hash": "79251ad1fc10c8976dbeca8b6732d3c736bec0b167cd4012eda27807f52acaf3"
+      },
+      "node-B": {
+        "statement": "Передумова B: строк розгляду заявок не більше 6 міс.",
+        "q": 0.8,
+        "requires": [],
+        "node_hash": "b51cda8047739cdfd8140ac131d0383d0480c81de6ae0b5edb4f6924cf5f91b3"
+      },
+      "node-C": {
+        "statement": "Базова передумова C",
+        "q": 0.9,
+        "requires": [],
+        "node_hash": "3c09ffd093fc9e61d4e5ef6582335fe161c21a489cd09c69937da2e6f9d902c2"
+      },
+      "node-G": {
+        "statement": "Мета G",
+        "q": 0.95,
+        "requires": [
+          "node-A",
+          "node-B"
+        ],
+        "node_hash": "59adab4028677c1778c322a8e0ab8806259a4f51c120485f6a6201504ff50568"
+      }
+    }
+  },
+  "ledger": [
+    {
+      "created_at": "2026-09-21T09:03:00Z",
+      "type": "ROUTING",
+      "epoch": 3,
+      "graph_version": 12,
+      "apply_status": "APPLIED",
+      "executor": {
+        "id": "judge-1",
+        "role": "JUDGE",
+        "kind": "LLM",
+        "name": "model-b",
+        "version": "2.0"
+      },
+      "payload": {
+        "attack_id": "attack-X",
+        "decision": "EXECUTE_VERIFICATION",
+        "reason_code": "HIGH_EL_VERIFIABLE",
+        "scope": "IN_SCOPE",
+        "target_class": "DIRECT",
+        "materiality": {
+          "p": 0.2,
+          "impact": 4.5,
+          "el": 0.9,
+          "reversibility": 0.6,
+          "tail_risk": false
+        },
+        "judges": [
+          "judge-1"
+        ],
+        "target": {
+          "node_id": "node-B",
+          "node_hash": "b51cda8047739cdfd8140ac131d0383d0480c81de6ae0b5edb4f6924cf5f91b3"
+        },
+        "damage": 1.0
+      },
+      "schema_version": "1.1",
+      "seq": 0,
+      "record_id": "rec-0000",
+      "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "record_hash": "bd3c877d20cf68b8d53a563c392f34987bd946176ef1f78c216728937ea6b473"
+    },
+    {
+      "created_at": "2026-09-21T09:12:00Z",
+      "type": "EVIDENCE",
+      "epoch": 3,
+      "graph_version": 12,
+      "apply_status": "APPLIED",
+      "executor": {
+        "id": "verifier-llm-2",
+        "role": "VERIFIER",
+        "kind": "LLM",
+        "name": "model-c",
+        "version": "3.1"
+      },
+      "task_id": "task-0040",
+      "idempotency_key": "5a9daa4ea85f3c3737aebc7849d1c04f5146940c9a2007e7c8d1cfbe3cfa4aff",
+      "payload": {
+        "attack_id": "attack-X",
+        "target": {
+          "node_id": "node-B",
+          "node_hash": "b51cda8047739cdfd8140ac131d0383d0480c81de6ae0b5edb4f6924cf5f91b3"
+        },
+        "prediction_id": "pred-1",
+        "cluster_id": "llm",
+        "tier": "T4",
+        "provenance": {
+          "source_type": "LLM_OUTPUT",
+          "retrieved_at": "2026-09-21T09:12:00Z",
+          "content_hash": "de110b6cc20eb90e361da32acce9558e233a86602f738a2b14e2838d474a21a9",
+          "screened_for_injection": true
+        },
+        "observation": {
+          "summary": "Схоже, що термін розгляду коротший за 6 міс."
+        },
+        "direction": "REFUTES_ATTACK",
+        "lr_raw": {
+          "low": 0.35,
+          "mid": 0.5,
+          "high": 0.7
+        },
+        "lr_effective": {
+          "low": 0.5,
+          "mid": 0.5,
+          "high": 0.7
+        },
+        "cap_applied": true,
+        "tie_break_key": "rec-0001"
+      },
+      "schema_version": "1.1",
+      "seq": 1,
+      "record_id": "rec-0001",
+      "prev_hash": "bd3c877d20cf68b8d53a563c392f34987bd946176ef1f78c216728937ea6b473",
+      "record_hash": "a84fcc544a4994607a7c836b59b1d52afbae91118e0d01605946ec18e9c7e2b6"
+    },
+    {
+      "created_at": "2026-09-21T09:20:00Z",
+      "type": "EVIDENCE",
+      "epoch": 3,
+      "graph_version": 12,
+      "apply_status": "APPLIED",
+      "executor": {
+        "id": "verifier-7",
+        "role": "VERIFIER",
+        "kind": "TOOL",
+        "name": "registry-lookup",
+        "version": "2.3.1"
+      },
+      "task_id": "task-0042",
+      "idempotency_key": "3e1f0d9731aec13706f0d9c1c9867bd7fa2c37bdd467f451044f187bf719a4ea",
+      "payload": {
+        "attack_id": "attack-X",
+        "target": {
+          "node_id": "node-B",
+          "node_hash": "b51cda8047739cdfd8140ac131d0383d0480c81de6ae0b5edb4f6924cf5f91b3"
+        },
+        "prediction_id": "pred-1",
+        "cluster_id": "gov_report",
+        "tier": "T1",
+        "provenance": {
+          "source_type": "PRIMARY_DOC",
+          "uri": "https://registry.example/stats/2026-q2",
+          "retrieved_at": "2026-09-21T09:19:30Z",
+          "published_at": "2026-07-15T00:00:00Z",
+          "content_hash": "0be238026867bbe3f03fb4de7303715df5f5f6ba1579ddb4788b72f13f0dc9e3",
+          "citation_of": [],
+          "screened_for_injection": true
+        },
+        "observation": {
+          "summary": "Медіана розгляду за 8 кварталів: 61 день.",
+          "raw_blob_hash": "9bd0115106ec5556ef07e21fc9b12921c5a01c2876bd7987f6e2e132f7d4330e"
+        },
+        "direction": "REFUTES_ATTACK",
+        "lr_raw": {
+          "low": 0.05,
+          "mid": 0.1,
+          "high": 0.2
+        },
+        "lr_effective": {
+          "low": 0.05,
+          "mid": 0.1,
+          "high": 0.2
+        },
+        "cap_applied": false,
+        "calibration_ref": {
+          "table_version": "cal-2026-09",
+          "sensitivity": 0.9,
+          "specificity": 0.95
+        },
+        "valid_until": "2026-12-21T00:00:00Z",
+        "tie_break_key": "rec-0002"
+      },
+      "schema_version": "1.1",
+      "seq": 2,
+      "record_id": "rec-0002",
+      "prev_hash": "a84fcc544a4994607a7c836b59b1d52afbae91118e0d01605946ec18e9c7e2b6",
+      "record_hash": "3c90c6a695daf6665f200d5b1d92159d530077941e0c691e9907d3a7061e0a91"
+    },
+    {
+      "created_at": "2026-09-21T09:31:00Z",
+      "type": "VERDICT",
+      "epoch": 3,
+      "graph_version": 12,
+      "apply_status": "APPLIED",
+      "executor": {
+        "id": "orchestrator",
+        "role": "ORCHESTRATOR",
+        "kind": "SYSTEM"
+      },
+      "payload": {
+        "attack_id": "attack-X",
+        "prior": 0.2,
+        "posterior": 0.012346,
+        "verdict": "REFUTED",
+        "thresholds": {
+          "confirm_at": 0.95,
+          "refute_at": 0.05
+        },
+        "evidence_set_hash": "96a4d2719cf2c10e420e21e5546b023990bab2287f14bc5c7f96302a085e0e5f",
+        "evidence_ids": [
+          "rec-0001",
+          "rec-0002"
+        ],
+        "clusters": [
+          {
+            "cluster_id": "gov_report",
+            "chosen_evidence_id": "rec-0002",
+            "ln_lr": -2.302585
+          },
+          {
+            "cluster_id": "llm",
+            "chosen_evidence_id": "rec-0001",
+            "ln_lr": -0.693147
+          }
+        ],
+        "grounded": true,
+        "rules_applied": [],
+        "l9_effect": {
+          "multiplier": 1.0,
+          "p_success_before": 0.46512,
+          "p_success_after": 0.5814
+        }
+      },
+      "schema_version": "1.1",
+      "seq": 3,
+      "record_id": "rec-0003",
+      "prev_hash": "3c90c6a695daf6665f200d5b1d92159d530077941e0c691e9907d3a7061e0a91",
+      "record_hash": "e17a21be48c8c9ccc9af7df74e4341467c6f1a3134c9f42b60f177c5379bd437"
+    },
+    {
+      "created_at": "2026-09-21T09:31:00Z",
+      "type": "AGGREGATE",
+      "epoch": 3,
+      "graph_version": 12,
+      "apply_status": "APPLIED",
+      "executor": {
+        "id": "orchestrator",
+        "role": "ORCHESTRATOR",
+        "kind": "SYSTEM"
+      },
+      "payload": {
+        "goal_id": "node-G",
+        "graph_version": 12,
+        "ledger_cutoff_seq": 2,
+        "mc": {
+          "samples": 20000,
+          "seed": 7
+        },
+        "p_success": {
+          "point": 0.5814,
+          "median": 0.587272,
+          "p10": 0.400759,
+          "p90": 0.75684
+        },
+        "attack_summary": [
+          {
+            "attack_id": "attack-X",
+            "verdict": "REFUTED",
+            "posterior": 0.012346,
+            "evidence_set_hash": "96a4d2719cf2c10e420e21e5546b023990bab2287f14bc5c7f96302a085e0e5f"
+          }
+        ],
+        "risk_register": [],
+        "residual_el_sum": 0.0,
+        "needs_reroute": [],
+        "off_path_attacks": [],
+        "excluded_evidence": [],
+        "regeneration_triggers": [],
+        "as_of": "2026-09-21T09:31:00Z"
+      },
+      "schema_version": "1.1",
+      "seq": 4,
+      "record_id": "rec-0004",
+      "prev_hash": "e17a21be48c8c9ccc9af7df74e4341467c6f1a3134c9f42b60f177c5379bd437",
+      "record_hash": "59f349331de5c958f7b1a7d54cbbb483bf03cbd892aa7f1e86e998ae262c6280"
+    },
+    {
+      "created_at": "2026-09-21T09:40:00Z",
+      "type": "MUTATION",
+      "epoch": 3,
+      "graph_version": 13,
+      "apply_status": "APPLIED",
+      "executor": {
+        "id": "orchestrator",
+        "role": "ORCHESTRATOR",
+        "kind": "SYSTEM"
+      },
+      "payload": {
+        "mutation_type": "REMOVE_SUBTREE",
+        "cause_attack_id": "attack-Z",
+        "nodes_removed": [
+          {
+            "node_id": "node-E",
+            "node_hash": "0b9d179e7bbcf99ae2019d0dc879924ff47189707048d152ab8a34b893c72d49"
+          }
+        ],
+        "antipattern_of": "node-E",
+        "delta_confidence": {
+          "before": 0.58,
+          "after": 0.51
+        }
+      },
+      "schema_version": "1.1",
+      "seq": 5,
+      "record_id": "rec-0005",
+      "prev_hash": "59f349331de5c958f7b1a7d54cbbb483bf03cbd892aa7f1e86e998ae262c6280",
+      "record_hash": "f16b56f9387ad55ae67363198179ebaf554a45b51edc636035c211439a16ee52"
+    },
+    {
+      "created_at": "2026-09-21T09:44:00Z",
+      "type": "EVIDENCE",
+      "epoch": 3,
+      "graph_version": 13,
+      "apply_status": "STALE",
+      "stale_reason": "TARGET_REMOVED",
+      "executor": {
+        "id": "verifier-7",
+        "role": "VERIFIER",
+        "kind": "TOOL",
+        "name": "registry-lookup",
+        "version": "2.3.1"
+      },
+      "task_id": "task-0045",
+      "idempotency_key": "300c1e6082208fffb13f6ce1b4b41c73d8f26a32443174dd8f85fa2fa3255d2c",
+      "payload": {
+        "attack_id": "attack-Y",
+        "target": {
+          "node_id": "node-E",
+          "node_hash": "0b9d179e7bbcf99ae2019d0dc879924ff47189707048d152ab8a34b893c72d49"
+        },
+        "prediction_id": "pred-9",
+        "cluster_id": "supplier_portal",
+        "tier": "T1",
+        "provenance": {
+          "source_type": "PRIMARY_DOC",
+          "uri": "https://supplier.example/status",
+          "retrieved_at": "2026-09-21T09:43:00Z",
+          "content_hash": "2a1f29791af3185a4d5c006b4818751fcf26d23c0fcc501ecaab2dda884b306b",
+          "screened_for_injection": true
+        },
+        "observation": {
+          "summary": "Портал показує обсяг як «під питанням»."
+        },
+        "direction": "SUPPORTS_ATTACK",
+        "lr_raw": {
+          "low": 2,
+          "mid": 4,
+          "high": 8
+        },
+        "lr_effective": {
+          "low": 2,
+          "mid": 4,
+          "high": 8
+        },
+        "cap_applied": false,
+        "tie_break_key": "rec-0006"
+      },
+      "schema_version": "1.1",
+      "seq": 6,
+      "record_id": "rec-0006",
+      "prev_hash": "f16b56f9387ad55ae67363198179ebaf554a45b51edc636035c211439a16ee52",
+      "record_hash": "6139ba95d88da5a44d7fede01ad7ac103c343e58d5f6f1a37fe1b51a89c7dc74"
+    }
+  ]
+}

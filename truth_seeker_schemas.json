@@ -166,7 +166,11 @@
       "type": "object",
       "properties": {
         "schema_version": {
-          "const": "1.0"
+          "enum": [
+            "1.0",
+            "1.1",
+            "1.2"
+          ]
         },
         "task_id": {
           "$ref": "#/$defs/Id"
@@ -871,6 +875,17 @@
           "items": {
             "$ref": "#/$defs/Id"
           }
+        },
+        "target": {
+          "$ref": "#/$defs/NodeRef"
+        },
+        "damage": {
+          "$ref": "#/$defs/Prob",
+          "description": "Частка шкоди для цілі, якщо атака справжня (L9: множник 1 - p*damage)."
+        },
+        "supersedes": {
+          "$ref": "#/$defs/Id",
+          "description": "record_id попереднього ROUTING цієї атаки."
         }
       },
       "additionalProperties": false,
@@ -880,6 +895,35 @@
         "reason_code",
         "scope",
         "target_class"
+      ],
+      "allOf": [
+        {
+          "description": "v1.1: активна верифікація мусить знати ціль, шкоду і p",
+          "if": {
+            "properties": {
+              "decision": {
+                "const": "EXECUTE_VERIFICATION"
+              }
+            },
+            "required": [
+              "decision"
+            ]
+          },
+          "then": {
+            "required": [
+              "target",
+              "damage",
+              "materiality"
+            ],
+            "properties": {
+              "materiality": {
+                "required": [
+                  "p"
+                ]
+              }
+            }
+          }
+        }
       ]
     },
     "MutationPayload": {
