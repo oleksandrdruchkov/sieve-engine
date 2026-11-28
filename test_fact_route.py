@@ -113,5 +113,33 @@ expect("endpoint interactions, ключ у x-goog-api-key, інструмент 
        seen["url"] == fr.INTERACTIONS_URL and seen["headers"]["x-goog-api-key"] == "KEY"
        and seen["body"]["tools"] == [{"type": "google_search"}] and seen["body"]["input"] == "запит")
 
+print("\nF9. Арифметика рахується, а не шукається")
+raw9 = json.dumps({"claims": [
+    {"claim_id": "c-1", "statement": "2+2=5", "kind": "FACT", "source_quote": "2+2=5"},
+    {"claim_id": "c-2", "statement": "Два плюс два дорівнює чотирьом", "kind": "FACT", "source_quote": "2 + 2 = 4"},
+    {"claim_id": "c-3", "statement": "Вежа", "kind": "FACT", "source_quote": "Вежа"}]}, ensure_ascii=False)
+cl9, w9 = fr.parse_claims(raw9, "2+2=5. 2 + 2 = 4. Вежа")
+expect("«2+2=5» і словесна форма з цитатою-рівністю → MATH, без попередження «закоротке»",
+       [c["kind"] for c in cl9] == [fr.MATH, fr.MATH, "NOT_A_CLAIM"]
+       and not any("2+2=5" in w and "закоротке" in w for w in w9), str((cl9, w9)))
+
+
+def no_net(*_):
+    raise AssertionError("арифметика не повинна йти в пошук")
+
+
+c1 = fr.check_claim(cl9[0], no_net, no_net)
+expect("2+2=5 → СПРОСТОВАНО з поясненням, без пошуку",
+       c1.verdict == "СПРОСТОВАНО" and "= 4, а не 5" in c1.warnings[0] and c1.p_false is None, str(c1))
+expect("2 + 2 = 4 → ПІДТВЕРДЖЕНО", fr.check_claim(cl9[1], no_net, no_net).verdict == "ПІДТВЕРДЖЕНО")
+mv = lambda t: fr.math_verdict(fr.math_expression(t))[0]  # noqa: E731
+expect("точна рівність не допускає похибки: 100+1=100 спростовано", mv("100+1=100") == "СПРОСТОВАНО")
+expect("округлення до вказаних знаків допустиме: 10/3=3.33 і 10/3=3.3",
+       mv("10/3=3.33") == mv("10/3=3.3") == "ПІДТВЕРДЖЕНО")
+expect("«≈» допускає 5%: 10/3 ≈ 3,3 так, 10/3 ≈ 3 ні", mv("10/3 ≈ 3,3") == "ПІДТВЕРДЖЕНО" and mv("10/3 ≈ 3") == "СПРОСТОВАНО")
+expect("речення з числами не вважається арифметикою",
+       fr.math_expression("Ейфелеву вежу збудували у 1889 році") is None
+       and fr.math_expression("Бюджет 500 ÷ 50 = 10 учасників") is None)
+
 print(f"\nПідсумок: {'усе пройдено' if not FAILS else 'ПРОВАЛИ: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)

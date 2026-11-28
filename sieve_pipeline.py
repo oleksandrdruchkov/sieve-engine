@@ -321,9 +321,10 @@ def _num(tok: str) -> float:
     return float(re.sub(r"[ \u00a0\u202f]", "", tok).replace(",", "."))
 
 
-def check_arithmetic(text: str, rel_tol: float = 0.05) -> list:
-    """Знаходить вирази «a op b … = c» і повертає ті, де c відрізняється від обчисленого більш ніж на rel_tol."""
-    errors = []
+def arithmetic_checks(text: str) -> list:
+    """Усі вирази «a op b … = c» у тексті з обчисленим значенням:
+    [{expression, stated, actual, approx}] — approx=True, якщо в рівності стоїть «≈»."""
+    out = []
     for m in _EXPR.finditer(text or ""):
         left, stated = m.group(1), _num(m.group(2))
         nums = [_num(t) for t in re.findall(_NUM, left)]
@@ -336,9 +337,16 @@ def check_arithmetic(text: str, rel_tol: float = 0.05) -> list:
             actual = eval(expr, {"__builtins__": {}}, {})   # лише числа й + - * /, зібрані вище
         except ZeroDivisionError:
             continue
-        if abs(actual - stated) > rel_tol * max(abs(actual), 1e-9):
-            errors.append({"expression": m.group(0).strip(), "stated": stated, "actual": round(actual, 2)})
-    return errors
+        out.append({"expression": m.group(0).strip(), "stated": stated, "actual": round(actual, 10),
+                    "approx": "≈" in m.group(0)})
+    return out
+
+
+def check_arithmetic(text: str, rel_tol: float = 0.05) -> list:
+    """Знаходить вирази «a op b … = c» і повертає ті, де c відрізняється від обчисленого більш ніж на rel_tol."""
+    return [{"expression": c["expression"], "stated": c["stated"], "actual": round(c["actual"], 2)}
+            for c in arithmetic_checks(text)
+            if abs(c["actual"] - c["stated"]) > rel_tol * max(abs(c["actual"]), 1e-9)]
 
 
 ROLES = ("PREMISE", "OBSTACLE")
