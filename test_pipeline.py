@@ -468,5 +468,38 @@ expect("правила: власне життя — факт, неважливе
 expect("якщо serves ніде не заповнено — ціль усі вузли (P не стає 1)",
        sp.plan_nodes({k: {**v, "serves": []} for k, v in cg.items()}) == set(cg))
 
+print("\nP16. Стратегічна умова — питання, а не застосована зміна (сценарій: фотопослуги дружини)")
+sreq, sg, _ = normalize_graph({
+    "requirements": [{"id": "R1", "text": "Прибуток > 0", "priority": "MUST",
+                      "criteria": [{"metric": "profit", "comparator": ">", "value": 0, "unit": "euros"}]}],
+    "nodes": [{"node_id": "n-7", "statement": "Організувати діяльність в Ірландії", "serves": ["R1"], "q": 0.5}]})
+photo = sp.parse_attack(json.dumps({"analysis": "За 500 € реально лише на наявному обладнанні.", "p_attack": 0.65,
+    "mutation": {"action": "REVISE", "choice": True,
+                 "add_conditions": ["sole trader на базі фотопослуг дружини з наявним обладнанням"]}},
+    ensure_ascii=False), sg["n-7"])
+expect("прапорець choice розібрано", photo["mutation"]["choice"] is True)
+sr = sp.run_sieve(sg, {"n-7": photo}, "2026-11-28T05:00:00Z", requirements=sreq)
+sq = sr.questions[0] if sr.questions else {}
+expect("умова, що обирає спосіб, не застосована — стала питанням STRATEGY_CHOICE",
+       sr.applied == [] and sq.get("kind") == "STRATEGY_CHOICE" and "фотопослуг дружини" in sq.get("text", "")
+       and "обирає за вас" in sr.blocked.get("n-7", ""), str(sr.questions))
+expect("до відповіді ризик лишається відкритим: P до = P після", near(sr.p_start, sr.p_end))
+sr_ok = sp.run_sieve(sg, {"n-7": photo}, "2026-11-28T05:00:00Z", requirements=sreq, allow_relax={sq["id"]})
+sfid = fid.fidelity(sp.confirm(sreq, ["R1"]), sg, sr_ok.graph_n, sr_ok.ledger)
+expect("«Так» — умову застосовано, поступку ADDED_CONDITION погоджено відповіддю",
+       sr_ok.applied == ["n-7"] and sr_ok.relaxed == ["n-7"]
+       and any(c["kind"] == "ADDED_CONDITION" and c["concession_id"] in sp.consent_from_answers(sr_ok, sfid.concessions)
+               for c in sfid.concessions), str([c["kind"] for c in sfid.concessions]))
+tech = sp.parse_attack('{"analysis": "x", "p_attack": 0.4, "mutation": {"action": "REVISE", "choice": false, '
+                       '"add_conditions": ["лише в будні"]}}', sg["n-7"])
+expect("технічна умова (choice false) застосовується як раніше",
+       sp.run_sieve(sg, {"n-7": tech}, "2026-11-28T05:00:00Z", requirements=sreq).applied == ["n-7"])
+expect("без умов choice нічого не блокує",
+       sp.run_sieve(sg, {"n-7": sp.parse_attack('{"analysis": "x", "p_attack": 0.4, "mutation": {"action": "DROP", '
+                                                '"choice": true}}', sg["n-7"])}, "2026-11-28T05:00:00Z").applied == ["n-7"])
+pr16 = sp.attack_prompt("x", sreq, sg["n-7"])
+expect("правило: стратегію обирає користувач; без «гарантовано» без розрахунку",
+       "не твоя роль" in pr16 and '"choice": true' in pr16 and "«гарантовано»" in pr16)
+
 print(f"\nПідсумок: {'усе пройдено' if not FAILS else 'ПРОВАЛИ: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)
