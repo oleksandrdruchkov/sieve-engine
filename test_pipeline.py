@@ -176,9 +176,13 @@ run = sp.run_sieve(nodes, attacks, "2026-11-28T00:00:00Z")
 expect("застосовано одну мутацію, graph_0 незмінний",
        run.applied == ["n-1"] and nodes["n-1"]["quantities"][0]["value"] == 40.0
        and run.graph_n["n-1"]["quantities"][0]["value"] == 80.0)
-q = nodes["n-1"]["q"] * nodes["n-2"]["q"]
-expect("P(успіх) до = Πq·(1−0.6)(1−0.3), після = Πq·(1−0.3)",
-       near(run.p_start, q * 0.4 * 0.7) and near(run.p_end, q * 0.7), f"{run.p_start:.4f} → {run.p_end:.4f}")
+expect("атакований вузол: надійність = 1 − p_attack (без подвійного рахунку з q); мутація без повторної "
+       "атаки не знижує ризик", near(run.p_start, 0.4 * 0.7) and near(run.p_end, 0.4 * 0.7)
+       and run.unverified == ["n-1"], f"{run.p_start:.4f} → {run.p_end:.4f}")
+rerun = sp.run_sieve(nodes, attacks, "2026-11-28T00:00:00Z",
+                     reattacks={"n-1": sp.parse_attack('{"analysis": "80 мс реально", "p_attack": 0.2}', nodes["n-1"])})
+expect("повторна атака на змінений вузол оновлює ризик: P = (1−0.2)(1−0.3)",
+       near(rerun.p_end, 0.8 * 0.7) and rerun.unverified == [], f"{rerun.p_end:.4f}")
 expect("Ledger цілий і валідний за схемою",
        not tm.verify_chain(run.ledger) and all(not check(r, ref("LedgerRecord")) for r in run.ledger),
        "; ".join(e for r in run.ledger for e in check(r, ref("LedgerRecord"))))
@@ -252,7 +256,9 @@ run2 = sp.run_sieve(nd2, {"n-1": att}, "2026-11-28T01:00:00Z")
 rep = sp.attack_report(nd2["n-1"], att, run2)
 expect("звіт містить походження, P атаки, аналіз, помилку арифметики, припущення і застосовану мутацію",
        all(x in rep for x in ("з тексту гіпотези", "80%", "## Аналіз", "«30 × 90 = 3 000» — насправді 2 700",
-                              "~400 годин", "Застосовано: study_time >=: 30 → 120 min/day")), rep)
+                              "~400 годин", "Не застосовано: у розрахунках атаки є помилки")), rep)
+expect("мутацію з помилкою арифметики заблоковано", run2.applied == [] and "n-1" in run2.blocked
+       and run2.graph_n["n-1"] == nd2["n-1"])
 rep2 = sp.attack_report(nd2["n-2"], sp.parse_attack('{"analysis": "x", "mutation": null}', nd2["n-2"]), run2)
 expect("звіт для виведеного твердження без мутації", "виведено моделлю" in rep2 and "Немає." in rep2)
 expect("describe_mutation для DROP", sp.describe_mutation(nd2["n-1"], None) == "вузол відкинуто")
@@ -317,6 +323,45 @@ expect("погодивши всі поступки, отримуємо PASS_WITH
 expect("умова без конфлікту не породжує вердикту",
        sp.condition_conflicts(breq, bg0, {**bg0, "n-1": {**bg0["n-1"], "conditions": ["english_learning_months == 0"]}})
        == [])
+
+print("\nP13. Порядок сита: цитати, передумови, DROP, пріоритет атак")
+_, qn, qw = normalize_graph({"requirements": [{"id": "R1", "text": "x", "priority": "MUST", "source": "USER_STATED",
+                                               "source_quote": "за   ТРИ місяці"}],
+                             "nodes": [{"node_id": "n-1", "statement": "a", "source": "USER_STATED",
+                                        "source_quote": "вигадана цитата", "serves": ["R1"]}]},
+                            hypothesis="Хочу B2 за три місяці")
+expect("цитата перевіряється на наявність у тексті (регістр і пробіли не важать)",
+       qn["n-1"]["source"] == "INFERRED" and any("вигадана" in w for w in qw), str(qw))
+qr, _n, _w = normalize_graph({"requirements": [{"id": "R1", "text": "x", "priority": "MUST", "source": "USER_STATED",
+                                                "source_quote": "за   ТРИ місяці"}], "nodes": [{"statement": "a"}]},
+                             hypothesis="Хочу B2 за три місяці")
+expect("справжня цитата лишає USER_STATED", qr[0]["source"] == "USER_STATED")
+dg_raw = {"requirements": [{"id": "R1", "text": "мета", "priority": "MUST"},
+                           {"id": "R2", "text": "інше", "priority": "SHOULD"}],
+          "nodes": [{"node_id": "n-1", "statement": "база", "serves": ["R2"], "q": 0.9},
+                    {"node_id": "n-2", "statement": "надбудова", "serves": ["R1"], "q": 0.8, "requires": ["n-1", "n-9"]},
+                    {"node_id": "n-3", "statement": "інше", "serves": ["R1"], "q": 0.9, "requires": ["n-2"]}]}
+dreq, dg, dw = normalize_graph(dg_raw)
+expect("неіснуюча передумова прибирається з попередженням", dg["n-2"]["requires"] == ["n-1"]
+       and any("n-9" in w for w in dw), str(dw))
+cyc = copy.deepcopy(dg_raw); cyc["nodes"][0]["requires"] = ["n-3"]
+_, cg, cw = normalize_graph(cyc)
+expect("цикл передумов розривається", any("циклічна" in w for w in cw), str(cw))
+drun = sp.run_sieve(dg, {"n-1": sp.parse_attack('{"analysis": "x", "p_attack": 0.5, "mutation": {"action": "DROP"}}',
+                                                 dg["n-1"])}, "2026-11-28T02:00:00Z", requirements=dreq)
+expect("DROP передумови: P до > 0, після = 0 (залежні вузли без опори)",
+       drun.p_start > 0 and drun.p_end == 0.0, f"{drun.p_start:.3f} → {drun.p_end:.3f}")
+lrun = sp.run_sieve(dg, {"n-3": sp.parse_attack('{"analysis": "x", "p_attack": 0.5, "mutation": {"action": "DROP"}}',
+                                                 dg["n-3"]), "n-2": sp.parse_attack(
+    '{"analysis": "x", "p_attack": 0.5, "mutation": {"action": "DROP"}}', dg["n-2"])},
+                    "2026-11-28T02:00:00Z", requirements=dreq)
+expect("DROP усіх виконавців MUST → P = 0 і вимога у lost", lrun.p_end == 0.0 and lrun.lost == ["R1"], str(lrun.lost))
+red = sp.run_sieve(dg, {"n-3": sp.parse_attack('{"analysis": "x", "p_attack": 0.5, "mutation": {"action": "DROP"}}',
+                                                dg["n-3"])}, "2026-11-28T02:00:00Z", requirements=dreq)
+expect("DROP зайвого вузла (MUST має інших виконавців, від нього ніхто не залежить) дозволено", red.p_end > 0)
+sel, skip = sp.attack_order(dg, dreq, 2)
+expect("при ліміті спершу атакуються вузли MUST, потім ті, від яких залежать інші",
+       sel == ["n-2", "n-3"] and skip == ["n-1"], f"{sel} / {skip}")
 
 print(f"\nПідсумок: {'усе пройдено' if not FAILS else 'ПРОВАЛИ: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)

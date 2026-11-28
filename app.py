@@ -1,13 +1,13 @@
 import json
-import time
 import traceback
 from datetime import datetime, timezone
 
 import streamlit as st
-from groq import Groq
+
+import llm_providers as llm
 
 import truth_seeker_fidelity as fid
-from sieve_pipeline import (attack_prompt, attack_report, classify_prompt, condition_conflicts, confirm,
+from sieve_pipeline import (apply_mutation, attack_order, attack_prompt, attack_report, classify_prompt, condition_conflicts, confirm,
                             conflicts_prompt, describe_mutation, extract_json, judge_verdicts_from, normalize_graph,
                             parse_attack, parse_classification, parse_conflicts, requirement_conflicts, run_sieve)
 
@@ -16,19 +16,25 @@ st.title("⚖️ Sieve Engine: Інтерактивний Аудит Гіпот�
 st.caption("Детерміноване Сито логічного виведення та захисту бізнес-вимог від ерозії")
 
 # ==================== Ініціалізація ====================
-client = None
-try:
-    api_key = st.secrets.get("GROQ_API_KEY")  # локально без secrets.toml `in st.secrets` падає
-except Exception:
-    api_key = None
-
-if api_key:
+def secret(name):
     try:
-        client = Groq(api_key=api_key)
-    except Exception as e:
-        st.error(f"Помилка ініціалізації Groq: {e}")
-else:
+        return st.secrets.get(name)  # локально без secrets.toml `in st.secrets` падає
+    except Exception:
+        return None
+
+
+KEYS = {"groq": secret("GROQ_API_KEY"), "gemini": secret("GEMINI_API_KEY")}
+# Перевірте актуальні списки: https://console.groq.com/docs/models і https://ai.google.dev/gemini-api/docs/models
+# llama-3.3-70b-versatile Groq вимкнув 16.08.2026 (model_not_found); заміни за console.groq.com/docs/deprecations
+MODELS = {"groq": ("openai/gpt-oss-120b", "qwen/qwen3.6-27b"),
+          "gemini": ("gemini-3.8-flash", "gemini-4-argon", "gemini-3.6-flash")}
+LABEL = {"groq": "Groq", "gemini": "Gemini"}
+available = [p for p in llm.PROVIDERS if KEYS[p]]
+client = bool(available)
+if not KEYS["groq"]:
     st.warning("⚠️ Не налаштовано GROQ_API_KEY у вкладці Secrets.")
+if not KEYS["gemini"]:
+    st.caption("ℹ️ Додайте GEMINI_API_KEY у Secrets, щоб атакувати й перевіряти іншою моделлю, ніж будує граф.")
 
 for key, default in {"graph_state": None, "analysis_complete": False, "run_log": []}.items():
     if key not in st.session_state:
@@ -40,22 +46,9 @@ for key, default in {"graph_state": None, "analysis_complete": False, "run_log":
 
 
 def call_llm(messages, model, temperature, json_mode=False, retries=3):
-    kwargs = {"model": model, "messages": messages, "temperature": temperature}
-    if json_mode:
-        kwargs["response_format"] = {"type": "json_object"}
-    for attempt in range(retries):
-        try:
-            return client.chat.completions.create(**kwargs).choices[0].message.content
-        except Exception as e:
-            msg = str(e)
-            if ("429" in msg or "rate" in msg.lower()) and attempt < retries - 1:
-                time.sleep(5 * (attempt + 1))  # ліміт запитів на хвилину
-                continue
-            if ("response_format" in kwargs and attempt < retries - 1
-                    and ("400" in msg or "response_format" in msg or "json" in msg.lower())):
-                kwargs.pop("response_format", None)  # модель не підтримує JSON mode
-                continue
-            raise
+    """model — пара (постачальник, назва моделі) з панелі конфігурації."""
+    provider, name = model
+    return llm.chat(provider, KEYS[provider], name, messages, temperature, json_mode=json_mode, retries=retries)
 
 
 def log(kind, text):
@@ -64,11 +57,29 @@ def log(kind, text):
 
 # ==================== ПАНЕЛЬ ВВЕДЕННЯ ====================
 st.subheader("📋 Конфігурація аналізу")
-col_model, col_temp, col_max = st.columns(3)
-with col_model:
-    # Перевірте актуальний список: https://console.groq.com/docs/models
-    # llama-3.3-70b-versatile Groq вимкнув 16.08.2026 (model_not_found); заміни за console.groq.com/docs/deprecations
-    active_model = st.selectbox("Модель Groq:", ("openai/gpt-oss-120b", "qwen/qwen3.6-27b"), index=0)
+
+
+def pick_model(title, key, prefer):
+    """Постачальник і модель для однієї ролі; prefer — бажаний постачальник, якщо для нього є ключ."""
+    opts = available or ["groq"]
+    c1, c2 = st.columns(2)
+    with c1:
+        prov = st.selectbox(f"{title}: постачальник", opts, index=opts.index(prefer) if prefer in opts else 0,
+                            format_func=LABEL.get, key=f"{key}_prov")
+    with c2:
+        name = st.selectbox(f"{title}: модель", MODELS[prov], index=0, key=f"{key}_model")
+    return prov, name
+
+
+other = "gemini" if "gemini" in available else "groq"
+st.caption("Роль кожної моделі окремо: незалежна модель для атаки й перевірки зменшує ризик, "
+           "що помилки графа підтвердить та сама модель.")
+active_model = pick_model("Граф і класифікація", "m_build", "groq")
+attack_model = pick_model("Red Team", "m_attack", other)
+verify_model = pick_model("Перевірка змінених тверджень", "m_verify", other)
+if attack_model == active_model:
+    st.caption("⚠️ Red Team — та сама модель, що будує граф: її помилки можуть самі себе підтвердити.")
+col_temp, col_max = st.columns(2)
 with col_temp:
     temperature = st.slider("Температура атаки (дослідницькість):", 0.0, 1.0, 0.5)
 with col_max:
@@ -122,7 +133,7 @@ if btn_run_analysis:
     reset_choices()
 
     if not client:
-        st.error("❌ Налаштуйте GROQ_API_KEY у Secrets перед запуском.")
+        st.error("❌ Налаштуйте GROQ_API_KEY або GEMINI_API_KEY у Secrets перед запуском.")
     elif not user_hypothesis.strip():
         st.error("❌ Введіть текст гіпотези перед аналізом.")
     else:
@@ -170,6 +181,8 @@ if btn_run_analysis:
    - "q": апріорна довіра, число від 0.1 до 1.0
    - "source": "USER_STATED", якщо твердження прямо є в тексті, інакше "INFERRED"
    - "source_quote": для USER_STATED — дослівний фрагмент гіпотези
+   - "requires": список node_id тверджень, без яких це твердження не може справдитися (передумови);
+     порожній список, якщо твердження самостійне. Без циклів.
 Твердження беруться ЛИШЕ з тексту. Не додавай засобів, яких людина не називала (курси, сервіси,
 інструменти). Якщо без неявного кроку план не має сенсу, додай його як "INFERRED".
 Поля "text" і "statement" пиши тією самою мовою, що й гіпотеза.
@@ -193,7 +206,7 @@ if btn_run_analysis:
                         ],
                         model=active_model, temperature=0.1, json_mode=True,
                     )
-                    reqs, nodes, warnings = normalize_graph(extract_json(raw))
+                    reqs, nodes, warnings = normalize_graph(extract_json(raw), user_hypothesis)
                     state = {
                         "hypothesis": user_hypothesis,
                         "requirements": reqs,
@@ -226,7 +239,10 @@ if btn_run_analysis:
 
         # КРОК 2: Red Team — структурована атака на кожен вузол
         if state:
-            node_ids = list(state["graph_0"].keys())[: int(max_nodes)]
+            node_ids, skipped = attack_order(state["graph_0"], state["requirements"], int(max_nodes))
+            if skipped:
+                log("warning", f"⚠️ Не атаковано через ліміт вузлів: {', '.join(skipped)}. "
+                               "Їхня довіра — лише апріорна оцінка моделі; збільште ліміт, щоб перевірити.")
             progress = st.progress(0.0, text="⏳ Крок 2/3: Red Team атакує вузли...")
             for i, node_id in enumerate(node_ids, 1):
                 node = state["graph_0"][node_id]
@@ -236,7 +252,7 @@ if btn_run_analysis:
                             {"role": "system", "content": "Ти суворий Red Team аналітик. Відповідаєш українською і лише JSON-об'єктом."},
                             {"role": "user", "content": attack_prompt(user_hypothesis, state["requirements"], node, attack_focus)},
                         ],
-                        model=active_model, temperature=temperature, json_mode=True,
+                        model=attack_model, temperature=temperature, json_mode=True,
                     )
                     state["attacks"][node_id] = parse_attack(raw_attack, node)
                 except Exception as err:
@@ -247,12 +263,39 @@ if btn_run_analysis:
             n_mut = sum(1 for a in state["attacks"].values() if a.get("mutation"))
             log("success", f"✅ Red Team: {len(node_ids)} атак, {n_mut} запропонованих мутацій.")
 
+            # КРОК 2б: повторна атака на змінені вузли — лише вона може знизити ризик після мутації
+            state["reattacks"] = {}
+            changed = []
+            for nid in node_ids:
+                a = state["attacks"][nid]
+                if not a.get("mutation") or a.get("arithmetic_errors"):
+                    continue
+                new = apply_mutation(state["graph_0"][nid], a["mutation"])
+                if new is not None and new is not state["graph_0"][nid]:
+                    changed.append((nid, new))
+            for i, (nid, new) in enumerate(changed, 1):
+                with st.spinner(f"⏳ Перевіряю змінене твердження {nid} ({i}/{len(changed)})..."):
+                    try:
+                        raw_re = call_llm(
+                            [{"role": "system", "content": "Ти суворий Red Team аналітик. Відповідаєш українською і лише JSON-об'єктом."},
+                             {"role": "user", "content": attack_prompt(
+                                 user_hypothesis, state["requirements"], new,
+                                 "Це твердження вже виправлено після попередньої атаки. Оціни, чи воно тепер "
+                                 "реалістичне; mutation постав null.")}],
+                            model=verify_model, temperature=temperature, json_mode=True)
+                        state["reattacks"][nid] = parse_attack(raw_re, new)
+                    except Exception as err:
+                        log("warning", f"⚠️ Повторна атака на {nid} не вдалася: {type(err).__name__}")
+            if changed:
+                log("success", f"✅ Повторно перевірено змінених тверджень: {len(state['reattacks'])}/{len(changed)}.")
+
         # КРОК 3: Сито — мутації -> Ledger -> P(успіх) (L9)
         if state:
             with st.spinner("⏳ Крок 3/3: Застосовую мутації і рахую P(успіх)..."):
                 try:
                     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    state["sieve"] = run_sieve(state["graph_0"], state["attacks"], now)
+                    state["sieve"] = run_sieve(state["graph_0"], state["attacks"], now,
+                                               reattacks=state.get("reattacks"), requirements=state["requirements"])
                     log("success", f"✅ Сито: застосовано мутацій — {len(state['sieve'].applied)}.")
                 except Exception as e:
                     state["sieve"] = None
@@ -281,6 +324,10 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
     # Умови мутацій, що суперечать критеріям вимог, — детермінований висновок для судді fidelity
     cond_conflicts = condition_conflicts(state["requirements"], state["graph_0"], run.graph_n)
     verdicts = judge_verdicts_from(cond_conflicts)
+    # Зачеплені мутаціями MUST без вердикту судді: людина-суддя підтверджує, що вимога збережена
+    for rid in req_by_id:
+        if rid not in verdicts and st.session_state.get(f"keep_{rid}"):
+            verdicts[rid] = {"status": "PRESERVED", "quote": "підтверджено користувачем"}
     try:
         probe = fid.fidelity(reqs, state["graph_0"], run.graph_n, run.ledger, judge_verdicts=verdicts)
         approved = {c["concession_id"] for c in probe.concessions if st.session_state.get(f"ok_{c['concession_id']}")}
@@ -293,12 +340,25 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
     st.divider()
     st.subheader("📊 Результати Аналізу")
     gate_val = res.gate["result"]
+    impossible = [c for c in state.get("req_conflicts", []) if c["source"] == "CHECKED"
+                  and req_by_id[c["a"]]["priority"] == req_by_id[c["b"]]["priority"] == "MUST"]
+    for c in impossible:
+        st.error(f"⛔ MUST-вимоги {c['a']} і {c['b']} несумісні: {c['reason']}. Такий план не може виконатися "
+                 "повністю — спершу змініть одну з вимог.")
+    if run.lost:
+        st.error(f"⛔ Після мутацій не лишилося жодного твердження для MUST-вимог: {', '.join(run.lost)}. "
+                 "P(успіх) = 0: план більше не веде до мети.")
     c1, c2, c3 = st.columns(3)
     c1.metric("P(успіх) плану", f"{run.p_end * 100:.1f}%", f"{(run.p_end - run.p_start) * 100:+.1f}% після мутацій")
     c2.metric("Сито Здорового Глузду (Gate)", gate_val)
     c3.metric("Alignment Score", f"{res.alignment_score * 100:.1f}%")
     st.caption(f"P(успіх) до атак з урахуванням відкритих ризиків: {run.p_start * 100:.1f}%. "
                "Оцінки ймовірностей дає LLM (рівень доказів T4) — це орієнтир, а не перевірений факт.")
+    if gate_val != "PASS" and gate_val != "PASS_WITH_CONSENT":
+        st.caption("P(успіх) рахується для плану ПІСЛЯ мутацій. Поки Gate не пройдено, цей план "
+                   "не відповідає вашим вимогам, тож число стосується іншого, послабленого плану.")
+    if run.unverified:
+        st.caption(f"Змінені, але повторно не перевірені вузли: {', '.join(run.unverified)} — ризик лишився як був.")
 
     if gate_val == "FAIL":
         st.error("❌ План відхилено: мутації послаблюють MUST-вимоги, і ви цього не погодили.")
@@ -338,6 +398,17 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
         else:
             note = " (запас, на вимогу не впливає)" if c["effect_on_requirement"] == "NONE" else ""
             st.markdown(f"- {line}{note}")
+
+    # --- Зачеплені MUST без вердикту судді
+    pending = [it["requirement_id"] for it in res.requirements
+               if it.get("judge_pending") and req_by_id[it["requirement_id"]]["priority"] == "MUST"]
+    pending += [rid for rid in req_by_id if st.session_state.get(f"keep_{rid}") and rid not in pending]
+    if pending:
+        st.divider()
+        st.subheader("⚖️ Чи збережено вимоги, які змінили мутації?")
+        st.caption("Сито бачить, що вузли цих вимог змінено, але не може саме вирішити, чи зміст збережено.")
+        for rid in sorted(set(pending)):
+            st.checkbox(f"{rid}: «{req_by_id[rid]['text']}» — після змін вимога досі виконується", key=f"keep_{rid}")
 
     # --- Підтвердження виведених MUST
     inferred = [r for r in state["requirements"] if r["priority"] == "MUST" and r["source"] != "USER_STATED"]
@@ -387,6 +458,12 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
                         st.markdown(f"- {x}")
                 if nid in run.applied:
                     st.warning("Мутація: " + describe_mutation(node, run.graph_n.get(nid)))
+                    ra = state.get("reattacks", {}).get(nid)
+                    if ra and ra.get("p_attack") is not None:
+                        st.caption(f"Повторна атака на змінене твердження: ймовірність хибності {ra['p_attack'] * 100:.0f}%. "
+                                   + (ra.get("analysis") or "")[:400])
+                elif nid in (run.blocked or {}):
+                    st.error("Мутацію не застосовано: " + run.blocked[nid])
                 elif a.get("mutation"):
                     st.caption("Запропонована мутація нічого не змінює у вузлі — не застосовано.")
                 for w in a.get("warnings", []):
