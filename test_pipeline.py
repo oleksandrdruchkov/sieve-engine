@@ -434,5 +434,39 @@ expect("відбір питань: спершу зміна обмеження, �
        and picked[1]["impact"] >= picked[2]["impact"] and picked[1]["node_id"] == "n-2", str(picked))
 expect("id питання стабільний", sp.question_id("n-1", "x") == sp.question_id("n-1", "x"))
 
+print("\nP15. Контекст і «неважливе ≠ хибне» (сценарій: сестра живе в Іспанії)")
+creq, cg, _ = normalize_graph({
+    "requirements": [{"id": "R1", "text": "Отримувати прибуток із закладу", "priority": "MUST"}],
+    "nodes": [{"node_id": "n-1", "statement": "Відкрити кав'ярню", "serves": ["R1"], "q": 0.6},
+              {"node_id": "n-2", "statement": "Знайти приміщення", "serves": [], "q": 0.7},
+              {"node_id": "n-6", "statement": "Сестра з чоловіком живуть в Іспанії на островах", "serves": [],
+               "q": 0.9}]})
+cg["n-1"]["requires"] = ["n-2"]
+expect("план = вузли, що служать вимогам, і їхні передумови; решта — контекст",
+       sp.plan_nodes(cg) == {"n-1", "n-2"} and sp.context_nodes(cg) == ["n-6"])
+expect("контекст не атакується", "n-6" not in sum(sp.attack_order(cg, creq, 10), []))
+p_plan = sp.p_success(cg, {})
+expect("контекст не знижує P(успіх): P = q(n-1)·q(n-2)", near(p_plan, 0.6 * 0.7), f"{p_plan:.3f}")
+cg_bad = {**cg, "n-6": {**cg["n-6"], "serves": ["R1"]}}
+cg_bad["n-6"]["node_hash"] = fid.node_hash(cg_bad["n-6"])
+irr = sp.parse_attack('{"analysis": "Не впливає на прибуток.", "relevance": "none", "p_attack": 0.95, '
+                      '"questions_for_user": ["Чи залучаєте ресурси сестри?"], "mutation": {"action": "DROP"}}', cg_bad["n-6"])
+expect("relevance NONE: без p_attack і мутації, з попередженням про суперечність із serves",
+       irr["relevance"] == "NONE" and irr["p_attack"] is None and irr["mutation"] is None
+       and any("перевірте" in w for w in irr["warnings"]), str(irr["warnings"]))
+r_irr = sp.run_sieve(cg_bad, {"n-6": irr}, "2026-11-28T04:00:00Z", requirements=creq)
+expect("неважливе не множить P на 0.05 і не відкидається: P до = P після",
+       near(r_irr.p_start, r_irr.p_end) and r_irr.applied == [] and "n-6" in r_irr.graph_n)
+expect("питань про неважливе не ставимо", sp.pick_questions(cg_bad, {"n-6": irr}, creq, r_irr) == [])
+expect("звіт: «на вимоги не впливає», без 95%",
+       "на вимоги плану не впливає" in sp.attack_report(cg_bad["n-6"], irr, r_irr)
+       and "95%" not in sp.attack_report(cg_bad["n-6"], irr, r_irr))
+pr = sp.attack_prompt("x", creq, cg["n-1"])
+expect("правила: власне життя — факт, неважливе ≠ хибне, ризики лише з тексту",
+       "про власне життя" in pr and "Неважливе — не те саме, що хибне" in pr and "розпорошення уваги" in pr
+       and '"relevance"' in pr)
+expect("якщо serves ніде не заповнено — ціль усі вузли (P не стає 1)",
+       sp.plan_nodes({k: {**v, "serves": []} for k, v in cg.items()}) == set(cg))
+
 print(f"\nПідсумок: {'усе пройдено' if not FAILS else 'ПРОВАЛИ: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)

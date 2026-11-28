@@ -254,12 +254,19 @@ def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = 
 8. Якщо вада залежить від обставини самого користувача, яку знає лише він (час, гроші, навички,
    документи), не вгадуй — постав нейтральне питання в "questions_for_user" (до 2), напр.
    «Скільки годин на тиждень ви реально маєте?», а не «Ви ж маєте 10 годин?».
+9. Що користувач каже про власне життя (родина, де живе, що має, що вміє), приймай як факт.
+   p_attack — ризик, що ПЛАН через це не спрацює, а не що людина сказала неправду.
+10. Якщо твердження не впливає на жодну вимогу, не атакуй його: "relevance": "NONE", p_attack null,
+    mutation null, і одним реченням поясни чому. Неважливе — не те саме, що хибне.
+11. Кожен ризик має спиратися на гіпотезу, вимоги або відповіді користувача. Ризик, якого там немає
+    («розпорошення уваги», «зайві поїздки»), — це припущення: пиши його в "assumptions", а не як факт.
 {('Фокус атаки: ' + focus.strip()) if focus.strip() else ''}
 
 Поверни лише JSON-об'єкт:
 {{"analysis": "2-3 абзаци: вада і яку вимогу вона зачіпає",
   "assumptions": ["припущення 1 — як перевірити", "..."],
   "p_attack": число 0..1 — ймовірність, що твердження в нинішньому вигляді хибне,
+  "relevance": "DIRECT" (впливає на вимоги) або "NONE" (не впливає ні на що),
   "questions_for_user": ["нейтральне питання про обставину користувача"] або [],
   "mutation": null або {{"action": "REVISE" або "DROP",
                "quantities": [{{"metric": "...", "comparator": "...", "value": число, "unit": "..."}}],
@@ -305,6 +312,7 @@ def parse_attack(raw: str, node: dict) -> dict:
     except Exception:
         text = re.sub(r"<think>[\s\S]*?</think>", "", raw or "").strip()
         return {"analysis": text, "assumptions": [], "p_attack": None, "mutation": None, "questions": [],
+                "relevance": "DIRECT",
                 "warnings": ["відповідь не JSON — показано як текст, мутації немає"],
                 "arithmetic_errors": check_arithmetic(text)}
     try:
@@ -312,6 +320,12 @@ def parse_attack(raw: str, node: dict) -> dict:
         p = min(0.95, max(0.05, p))        # LLM-оцінка (T4): не даємо їй закрити чи підтвердити атаку
     except (TypeError, ValueError):
         p = None
+    relevance = "NONE" if str(data.get("relevance", "")).strip().upper() == "NONE" else "DIRECT"
+    if relevance == "NONE":
+        if node.get("serves"):
+            warnings.append(f"Red Team вважає твердження неважливим, але граф каже, що воно обслуговує "
+                            f"{', '.join(node['serves'])} — перевірте; ризик для нього не рахується")
+        p, data = None, {**data, "mutation": None}   # неважливе ≠ хибне: без p_attack і мутації
     mut = data.get("mutation")
     clean = None
     if isinstance(mut, dict):
@@ -334,7 +348,7 @@ def parse_attack(raw: str, node: dict) -> dict:
     qs_raw = data.get("questions_for_user") or []
     questions = [str(x).strip() for x in (qs_raw if isinstance(qs_raw, list) else []) if str(x).strip()][:2]
     return {"analysis": analysis, "assumptions": assumptions, "p_attack": p, "mutation": clean,
-            "questions": questions,
+            "questions": questions, "relevance": relevance,
             "warnings": warnings, "arithmetic_errors": check_arithmetic("\n".join([analysis] + assumptions))}
 
 
@@ -373,6 +387,24 @@ def _ancestors(nodes: dict, start: str) -> set:
     return seen
 
 
+def plan_nodes(graph: dict) -> set:
+    """Вузли, від яких залежить мета: ті, що обслуговують хоч одну вимогу, і всі їхні передумови.
+    Решта — контекст (напр. «сестра живе в Іспанії»): він не атакується і не входить у P(успіх),
+    інакше будь-яка зайва деталь знижувала б P, а її DROP штучно «покращував» план.
+    Якщо жоден вузол нічому не служить (модель не заповнила serves), ціллю лишаються всі вузли."""
+    serving = [nid for nid, n in graph.items() if n.get("serves")]
+    if not serving:
+        return set(graph)
+    out = set()
+    for nid in serving:
+        out |= _ancestors(graph, nid)
+    return out
+
+
+def context_nodes(graph: dict) -> list:
+    return sorted(set(graph) - plan_nodes(graph))
+
+
 def lost_musts(requirements, graph_0: dict, graph: dict) -> list:
     """MUST-вимоги, які в graph_0 мали вузли-виконавці, а в graph не мають жодного."""
     if not requirements:
@@ -397,7 +429,7 @@ def p_success(graph: dict, attacks: dict, requirements=None, graph_0=None) -> fl
     nodes = {nid: l9.Node(1.0 if attacks.get(nid) is not None else n["q"],
                           [d for d in n.get("requires", []) if d in graph])
              for nid, n in graph.items()}
-    nodes[GOAL] = l9.Node(1.0, sorted(graph))
+    nodes[GOAL] = l9.Node(1.0, sorted(plan_nodes(graph)))
     atks = [l9.Attack(f"attack-{nid}", nid, p) for nid, p in sorted(attacks.items())
             if nid in graph and p is not None]
     return l9.p_success(nodes, GOAL, atks, {a.id: l9.verdict(a) for a in atks})
@@ -549,6 +581,8 @@ def pick_questions(graph: dict, attacks: dict, requirements, run: SieveRun, limi
     qs = [dict(q, impact=None) for q in (run.questions or [])]
     personal = []
     for nid, a in attacks.items():
+        if a.get("relevance") == "NONE" or nid not in plan_nodes(graph):
+            continue                       # питання про те, що на мету не впливає, — зайва праця для людини
         for text in a.get("questions") or []:
             personal.append({"id": question_id(nid, text), "kind": "PERSONAL_FACT", "node_id": nid,
                              "text": text, "impact": question_impact(graph, attacks, requirements, nid)})
@@ -564,6 +598,7 @@ def pick_questions(graph: dict, attacks: dict, requirements, run: SieveRun, limi
 def attack_order(graph: dict, requirements: list, limit: int):
     """Які вузли атакувати при ліміті: спершу ті, що обслуговують MUST, і ті, від яких залежить
     найбільше інших, потім виведені моделлю, потім з найменшим q. Повертає (атакувати, пропущені)."""
+    graph = {k: v for k, v in graph.items() if k in plan_nodes(graph)}
     musts = {r["id"] for r in requirements if r["priority"] == "MUST"}
     dependents = {nid: sum(1 for other in graph if other != nid and nid in _ancestors(graph, other))
                   for nid in graph}
@@ -645,7 +680,9 @@ def attack_report(node: dict, attack: dict, run) -> str:
     L = [f"# Атака на {nid}", "", f"**Твердження:** {node['statement']}", f"**Походження:** {origin}"]
     if node.get("quantities"):
         L.append("**Параметри:** " + "; ".join(_fmt_q(q) for q in node["quantities"]))
-    if attack.get("p_attack") is not None:
+    if attack.get("relevance") == "NONE":
+        L.append("**Red Team:** на вимоги плану не впливає — не атаковано, у P(успіх) не враховано")
+    elif attack.get("p_attack") is not None:
         L.append(f"**Оцінка LLM, що твердження хибне (T4):** {attack['p_attack'] * 100:.0f}%")
     L += ["", "## Аналіз", "", attack.get("analysis") or "—"]
     if attack.get("arithmetic_errors"):

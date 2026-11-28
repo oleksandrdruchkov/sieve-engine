@@ -9,7 +9,7 @@ import llm_providers as llm
 
 import truth_seeker_fidelity as fid
 from sieve_pipeline import (apply_mutation, attack_order, attack_prompt, consent_from_answers,
-                            mark_constraints, pick_questions, attack_report, classify_prompt, condition_conflicts, confirm,
+                            context_nodes, mark_constraints, pick_questions, attack_report, classify_prompt, condition_conflicts, confirm,
                             conflicts_prompt, describe_mutation, extract_json, judge_verdicts_from, normalize_graph,
                             parse_attack, parse_classification, parse_conflicts, requirement_conflicts, run_sieve)
 
@@ -353,6 +353,10 @@ if btn_run_analysis:
             if state["constraint_nodes"]:
                 log("info", f"🔒 Не атакую ваші обмеження (це рамка плану, а не твердження): "
                             f"{', '.join(state['constraint_nodes'])}.")
+            state["context_nodes"] = context_nodes(state["graph_0"])
+            if state["context_nodes"]:
+                log("info", f"📎 Контекст, на мету не впливає (не атакую, у P(успіх) не враховую): "
+                            + "; ".join(f"{n} «{state['graph_0'][n]['statement']}»" for n in state["context_nodes"]))
             attackable = {k: v for k, v in state["graph_0"].items() if k not in state["constraint_nodes"]}
             node_ids, skipped = attack_order(attackable, state["requirements"], int(max_nodes))
             if skipped:
@@ -603,7 +607,9 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
                 st.markdown(f"**Твердження:** {node['statement']}")
                 if node.get("source") != "USER_STATED":
                     st.caption("🔎 Виведено моделлю: у вашому тексті цього немає. Перевірте, чи план справді це передбачає.")
-                if a.get("p_attack") is not None:
+                if a.get("relevance") == "NONE":
+                    st.caption("📎 Red Team: на вимоги плану не впливає — не атаковано, у P(успіх) не враховано.")
+                elif a.get("p_attack") is not None:
                     st.caption(f"Оцінка LLM, що твердження хибне: {a['p_attack'] * 100:.0f}%")
                 st.info(a["analysis"] or "—")
                 for e in a.get("arithmetic_errors", []):
