@@ -76,7 +76,11 @@ def normalize_quantities(items, warnings, where):
 
 
 def _squash(s: str) -> str:
-    return re.sub(r"\s+", " ", str(s or "")).strip().lower()
+    """Для звірки цитат: без регістру, лапок, розділових знаків і зайвих пробілів;
+    апостроф (' ’ ʼ) зводиться до одного знака, бо модель і користувач пишуть його по-різному."""
+    t = re.sub(r"[’ʼ`]", "'", str(s or "").lower())
+    t = re.sub(r"[«»„“”\"‚‘.,;:!?()\[\]…—–-]", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
 
 
 def quote_in_text(quote: str, hypothesis) -> bool:

@@ -336,6 +336,12 @@ qr, _n, _w = normalize_graph({"requirements": [{"id": "R1", "text": "x", "priori
                                                 "source_quote": "за   ТРИ місяці"}], "nodes": [{"statement": "a"}]},
                              hypothesis="Хочу B2 за три місяці")
 expect("справжня цитата лишає USER_STATED", qr[0]["source"] == "USER_STATED")
+expect("лапки, розділові знаки й форма апострофа не заважають збігу",
+       sp.quote_in_text("домальовувати факти", "схильність «домальовувати» факти")
+       and sp.quote_in_text("дані не сходяться", "«тут дані не сходяться»")
+       and sp.quote_in_text("м'ясо", "мʼясо, риба"))
+expect("змінене слово — не цитата (честно ≠ чесно)",
+       not sp.quote_in_text("честно сказати", "краще чесно сказати"))
 dg_raw = {"requirements": [{"id": "R1", "text": "мета", "priority": "MUST"},
                            {"id": "R2", "text": "інше", "priority": "SHOULD"}],
           "nodes": [{"node_id": "n-1", "statement": "база", "serves": ["R2"], "q": 0.9},
