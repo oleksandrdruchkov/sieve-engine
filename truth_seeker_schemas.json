@@ -1480,6 +1480,17 @@
         },
         "node_hash": {
           "$ref": "#/$defs/Sha256"
+        },
+        "source": {
+          "enum": [
+            "USER_STATED",
+            "INFERRED"
+          ],
+          "description": "INFERRED — твердження вивела модель, у тексті користувача його немає."
+        },
+        "source_quote": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "additionalProperties": false,
@@ -1492,6 +1503,25 @@
         "requires",
         "q",
         "node_hash"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "source": {
+                "const": "USER_STATED"
+              }
+            },
+            "required": [
+              "source"
+            ]
+          },
+          "then": {
+            "required": [
+              "source_quote"
+            ]
+          }
+        }
       ]
     },
     "GoalFreezePayload": {
