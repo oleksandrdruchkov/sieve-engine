@@ -4,7 +4,8 @@
     extract_json(raw_text)   -> dict   : JSON-об'єкт з відповіді LLM (<think>, огорожі, текст навколо)
     normalize_graph(data)    -> (requirements, nodes, warnings) у форматі truth_seeker_fidelity
     attack_prompt(...)       -> str    : запит Red Team з гіпотезою, вимогами і вузлом
-    parse_attack(raw, node)  -> dict   : аналіз, припущення, p_attack, мутація
+    parse_attack(raw, node)  -> dict   : аналіз, припущення, p_attack, мутація, помилки арифметики
+    check_arithmetic(text)   -> list   : вирази «a ÷ b = c», де c не збігається з розрахунком
     apply_mutation(node, m)  -> вузол | None (вузол відкинуто) | той самий вузол (змін немає)
     run_sieve(...)           -> SieveRun: graph_N, Ledger мутацій, P(успіх) до/після (L9), FidelityResult
 """
@@ -146,6 +147,8 @@ def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = 
         for r in requirements)
     qs = "; ".join(_fmt_q(q) for q in node.get("quantities", [])) or "немає"
     serves = ", ".join(node.get("serves", [])) or "жодній"
+    metrics = "; ".join(f'"{q["metric"]}" {q["comparator"]} ({q["unit"] or "без одиниць"})'
+                        for q in node.get("quantities", [])) or "немає (лише умови або DROP)"
     return f"""Ти — Red Team аналітик. Атакуєш ОДНЕ твердження плану.
 
 <hypothesis>
@@ -162,9 +165,14 @@ def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = 
 Правила:
 1. Пиши українською.
 2. Спирайся лише на числа з гіпотези і вимог. Не вигадуй досліджень, статистики чи джерел.
-   Будь-яку власну оцінку познач як припущення і поясни, як її перевірити.
-3. Якщо твердження варто послабити, запропонуй мутацію: нові значення ТИХ САМИХ метрик
-   (те саме "metric", "comparator", "unit"), або нові умови, або відкинути вузол.
+   Будь-яку власну оцінку, зокрема загальноприйняті наближення й норми, познач як припущення
+   і поясни, як її перевірити (прилад або спосіб має справді вимірювати саме цю величину).
+3. Кожен розрахунок пиши окремим виразом лише з чисел: «77 000 ÷ 30 = 2 567»
+   (знаки × ÷ + −, без одиниць усередині виразу). Перевір кожен вираз перед відповіддю:
+   застосунок перерахує їх і позначить помилки.
+4. Мутація — ОДНА, найкраща. Альтернативи описуй лише в "analysis".
+   Змінювати можна тільки ці метрики вузла: {metrics}.
+   Якщо потрібна зміна величини, якої тут немає (наприклад, строку), опиши її як нову умову.
 {('Фокус атаки: ' + focus.strip()) if focus.strip() else ''}
 
 Поверни лише JSON-об'єкт:
@@ -177,6 +185,36 @@ def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = 
                "remove_scope": ["тег обсягу, який більше не покривається"]}}}}"""
 
 
+# ---------- детермінована перевірка арифметики в тексті атаки
+_NUM = r"\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?"
+_OP = r"\s*(?:[×x*÷/+−]|\s-\s)\s*"
+_EXPR = re.compile(rf"(?<![\d.,])((?:{_NUM})(?:{_OP}(?:{_NUM}))+)\s*[=≈]\s*≈?\s*({_NUM})(?![\d])")
+
+
+def _num(tok: str) -> float:
+    return float(re.sub(r"[ \u00a0\u202f]", "", tok).replace(",", "."))
+
+
+def check_arithmetic(text: str, rel_tol: float = 0.05) -> list:
+    """Знаходить вирази «a op b … = c» і повертає ті, де c відрізняється від обчисленого більш ніж на rel_tol."""
+    errors = []
+    for m in _EXPR.finditer(text or ""):
+        left, stated = m.group(1), _num(m.group(2))
+        nums = [_num(t) for t in re.findall(_NUM, left)]
+        ops = [o.strip() for o in re.findall(_OP, left)]
+        if len(ops) != len(nums) - 1:
+            continue
+        expr = "".join(f"{n!r}{ {'×': '*', 'x': '*', '÷': '/', '−': '-'}.get(o, o) if i < len(ops) else ''}"
+                       for i, (n, o) in enumerate(zip(nums, ops + [""])))
+        try:
+            actual = eval(expr, {"__builtins__": {}}, {})   # лише числа й + - * /, зібрані вище
+        except ZeroDivisionError:
+            continue
+        if abs(actual - stated) > rel_tol * max(abs(actual), 1e-9):
+            errors.append({"expression": m.group(0).strip(), "stated": stated, "actual": round(actual, 2)})
+    return errors
+
+
 def parse_attack(raw: str, node: dict) -> dict:
     """Відповідь Red Team -> {analysis, assumptions, p_attack, mutation, warnings}. Не кидає винятків."""
     warnings = []
@@ -185,7 +223,8 @@ def parse_attack(raw: str, node: dict) -> dict:
     except Exception:
         text = re.sub(r"<think>[\s\S]*?</think>", "", raw or "").strip()
         return {"analysis": text, "assumptions": [], "p_attack": None, "mutation": None,
-                "warnings": ["відповідь не JSON — показано як текст, мутації немає"]}
+                "warnings": ["відповідь не JSON — показано як текст, мутації немає"],
+                "arithmetic_errors": check_arithmetic(text)}
     try:
         p = float(data.get("p_attack"))
         p = min(0.95, max(0.05, p))        # LLM-оцінка (T4): не даємо їй закрити чи підтвердити атаку
@@ -208,9 +247,10 @@ def parse_attack(raw: str, node: dict) -> dict:
             clean = {"action": "REVISE", "quantities": qs,
                      "add_conditions": [str(x).strip() for x in mut.get("add_conditions") or [] if str(x).strip()],
                      "remove_scope": [str(x).strip() for x in mut.get("remove_scope") or [] if str(x).strip()]}
-    return {"analysis": str(data.get("analysis", "")).strip(),
-            "assumptions": [str(x).strip() for x in data.get("assumptions") or [] if str(x).strip()],
-            "p_attack": p, "mutation": clean, "warnings": warnings}
+    analysis = str(data.get("analysis", "")).strip()
+    assumptions = [str(x).strip() for x in data.get("assumptions") or [] if str(x).strip()]
+    return {"analysis": analysis, "assumptions": assumptions, "p_attack": p, "mutation": clean,
+            "warnings": warnings, "arithmetic_errors": check_arithmetic("\n".join([analysis] + assumptions))}
 
 
 def apply_mutation(node: dict, mutation):
