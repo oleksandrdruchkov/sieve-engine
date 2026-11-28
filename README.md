@@ -33,11 +33,24 @@
 ## Запуск застосунку
 ```bash
 pip install -r requirements.txt
-streamlit run app.py          # ключ GROQ_API_KEY у .streamlit/secrets.toml або в Secrets на Streamlit Cloud
+streamlit run app.py          # ключі в .streamlit/secrets.toml або в Secrets на Streamlit Cloud
+```
+
+```toml
+# .streamlit/secrets.toml
+GROQ_API_KEY = "..."
+GEMINI_API_KEY = "..."      # необов'язково: друга модель для Red Team і перевірки
+```
+
+Моделі задаються окремо для трьох ролей: **граф і класифікація**, **Red Team**, **перевірка змінених
+тверджень**. Якщо є `GEMINI_API_KEY`, Red Team і перевірка типово йдуть у Gemini, а граф будує Groq:
+незалежна модель не підтверджує власних помилок декомпозиції. Gemini викликається через
+OpenAI-сумісний REST (`llm_providers.py`), окремий SDK не потрібен.
 ```
 
 ## Запуск тестів
 ```bash
+python3 test_providers.py     # виклики Groq/Gemini, повтори, JSON mode (без мережі)
 python3 test_pipeline.py      # шлях застосунку: відповідь LLM -> граф -> Fidelity (без мережі)
 python3 test_fidelity.py
 python3 test_materialize.py   # L9 і Ledger на truth_seeker_examples.json

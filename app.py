@@ -1,10 +1,10 @@
 import json
-import time
 import traceback
 from datetime import datetime, timezone
 
 import streamlit as st
-from groq import Groq
+
+import llm_providers as llm
 
 import truth_seeker_fidelity as fid
 from sieve_pipeline import (apply_mutation, attack_order, attack_prompt, attack_report, classify_prompt, condition_conflicts, confirm,
@@ -16,19 +16,25 @@ st.title("⚖️ Sieve Engine: Інтерактивний Аудит Гіпот�
 st.caption("Детерміноване Сито логічного виведення та захисту бізнес-вимог від ерозії")
 
 # ==================== Ініціалізація ====================
-client = None
-try:
-    api_key = st.secrets.get("GROQ_API_KEY")  # локально без secrets.toml `in st.secrets` падає
-except Exception:
-    api_key = None
-
-if api_key:
+def secret(name):
     try:
-        client = Groq(api_key=api_key)
-    except Exception as e:
-        st.error(f"Помилка ініціалізації Groq: {e}")
-else:
+        return st.secrets.get(name)  # локально без secrets.toml `in st.secrets` падає
+    except Exception:
+        return None
+
+
+KEYS = {"groq": secret("GROQ_API_KEY"), "gemini": secret("GEMINI_API_KEY")}
+# Перевірте актуальні списки: https://console.groq.com/docs/models і https://ai.google.dev/gemini-api/docs/models
+# llama-3.3-70b-versatile Groq вимкнув 16.08.2026 (model_not_found); заміни за console.groq.com/docs/deprecations
+MODELS = {"groq": ("openai/gpt-oss-120b", "qwen/qwen3.6-27b"),
+          "gemini": ("gemini-3.8-flash", "gemini-4-argon", "gemini-3.6-flash")}
+LABEL = {"groq": "Groq", "gemini": "Gemini"}
+available = [p for p in llm.PROVIDERS if KEYS[p]]
+client = bool(available)
+if not KEYS["groq"]:
     st.warning("⚠️ Не налаштовано GROQ_API_KEY у вкладці Secrets.")
+if not KEYS["gemini"]:
+    st.caption("ℹ️ Додайте GEMINI_API_KEY у Secrets, щоб атакувати й перевіряти іншою моделлю, ніж будує граф.")
 
 for key, default in {"graph_state": None, "analysis_complete": False, "run_log": []}.items():
     if key not in st.session_state:
@@ -40,22 +46,9 @@ for key, default in {"graph_state": None, "analysis_complete": False, "run_log":
 
 
 def call_llm(messages, model, temperature, json_mode=False, retries=3):
-    kwargs = {"model": model, "messages": messages, "temperature": temperature}
-    if json_mode:
-        kwargs["response_format"] = {"type": "json_object"}
-    for attempt in range(retries):
-        try:
-            return client.chat.completions.create(**kwargs).choices[0].message.content
-        except Exception as e:
-            msg = str(e)
-            if ("429" in msg or "rate" in msg.lower()) and attempt < retries - 1:
-                time.sleep(5 * (attempt + 1))  # ліміт запитів на хвилину
-                continue
-            if ("response_format" in kwargs and attempt < retries - 1
-                    and ("400" in msg or "response_format" in msg or "json" in msg.lower())):
-                kwargs.pop("response_format", None)  # модель не підтримує JSON mode
-                continue
-            raise
+    """model — пара (постачальник, назва моделі) з панелі конфігурації."""
+    provider, name = model
+    return llm.chat(provider, KEYS[provider], name, messages, temperature, json_mode=json_mode, retries=retries)
 
 
 def log(kind, text):
@@ -64,11 +57,29 @@ def log(kind, text):
 
 # ==================== ПАНЕЛЬ ВВЕДЕННЯ ====================
 st.subheader("📋 Конфігурація аналізу")
-col_model, col_temp, col_max = st.columns(3)
-with col_model:
-    # Перевірте актуальний список: https://console.groq.com/docs/models
-    # llama-3.3-70b-versatile Groq вимкнув 16.08.2026 (model_not_found); заміни за console.groq.com/docs/deprecations
-    active_model = st.selectbox("Модель Groq:", ("openai/gpt-oss-120b", "qwen/qwen3.6-27b"), index=0)
+
+
+def pick_model(title, key, prefer):
+    """Постачальник і модель для однієї ролі; prefer — бажаний постачальник, якщо для нього є ключ."""
+    opts = available or ["groq"]
+    c1, c2 = st.columns(2)
+    with c1:
+        prov = st.selectbox(f"{title}: постачальник", opts, index=opts.index(prefer) if prefer in opts else 0,
+                            format_func=LABEL.get, key=f"{key}_prov")
+    with c2:
+        name = st.selectbox(f"{title}: модель", MODELS[prov], index=0, key=f"{key}_model")
+    return prov, name
+
+
+other = "gemini" if "gemini" in available else "groq"
+st.caption("Роль кожної моделі окремо: незалежна модель для атаки й перевірки зменшує ризик, "
+           "що помилки графа підтвердить та сама модель.")
+active_model = pick_model("Граф і класифікація", "m_build", "groq")
+attack_model = pick_model("Red Team", "m_attack", other)
+verify_model = pick_model("Перевірка змінених тверджень", "m_verify", other)
+if attack_model == active_model:
+    st.caption("⚠️ Red Team — та сама модель, що будує граф: її помилки можуть самі себе підтвердити.")
+col_temp, col_max = st.columns(2)
 with col_temp:
     temperature = st.slider("Температура атаки (дослідницькість):", 0.0, 1.0, 0.5)
 with col_max:
@@ -122,7 +133,7 @@ if btn_run_analysis:
     reset_choices()
 
     if not client:
-        st.error("❌ Налаштуйте GROQ_API_KEY у Secrets перед запуском.")
+        st.error("❌ Налаштуйте GROQ_API_KEY або GEMINI_API_KEY у Secrets перед запуском.")
     elif not user_hypothesis.strip():
         st.error("❌ Введіть текст гіпотези перед аналізом.")
     else:
@@ -241,7 +252,7 @@ if btn_run_analysis:
                             {"role": "system", "content": "Ти суворий Red Team аналітик. Відповідаєш українською і лише JSON-об'єктом."},
                             {"role": "user", "content": attack_prompt(user_hypothesis, state["requirements"], node, attack_focus)},
                         ],
-                        model=active_model, temperature=temperature, json_mode=True,
+                        model=attack_model, temperature=temperature, json_mode=True,
                     )
                     state["attacks"][node_id] = parse_attack(raw_attack, node)
                 except Exception as err:
@@ -271,7 +282,7 @@ if btn_run_analysis:
                                  user_hypothesis, state["requirements"], new,
                                  "Це твердження вже виправлено після попередньої атаки. Оціни, чи воно тепер "
                                  "реалістичне; mutation постав null.")}],
-                            model=active_model, temperature=temperature, json_mode=True)
+                            model=verify_model, temperature=temperature, json_mode=True)
                         state["reattacks"][nid] = parse_attack(raw_re, new)
                     except Exception as err:
                         log("warning", f"⚠️ Повторна атака на {nid} не вдалася: {type(err).__name__}")
