@@ -451,16 +451,57 @@ cg_bad = {**cg, "n-6": {**cg["n-6"], "serves": ["R1"]}}
 cg_bad["n-6"]["node_hash"] = fid.node_hash(cg_bad["n-6"])
 irr = sp.parse_attack('{"analysis": "Не впливає на прибуток.", "relevance": "none", "p_attack": 0.95, '
                       '"questions_for_user": ["Чи залучаєте ресурси сестри?"], "mutation": {"action": "DROP"}}', cg_bad["n-6"])
-expect("relevance NONE: без p_attack і мутації, з попередженням про суперечність із serves",
-       irr["relevance"] == "NONE" and irr["p_attack"] is None and irr["mutation"] is None
-       and any("перевірте" in w for w in irr["warnings"]), str(irr["warnings"]))
+expect("«не впливає» для вузла з serves відхилено: не перевірено, без p_attack і мутації",
+       irr["relevance"] == "DIRECT" and bool(irr["relevance_conflict"]) and irr["p_attack"] is None
+       and irr["mutation"] is None and any("не перевірено" in w for w in irr["warnings"]), str(irr["warnings"]))
 r_irr = sp.run_sieve(cg_bad, {"n-6": irr}, "2026-11-28T04:00:00Z", requirements=creq)
-expect("неважливе не множить P на 0.05 і не відкидається: P до = P після",
+expect("суперечлива відповідь не множить P на 0.05 і не відкидає вузол: P до = P після",
        near(r_irr.p_start, r_irr.p_end) and r_irr.applied == [] and "n-6" in r_irr.graph_n)
-expect("питань про неважливе не ставимо", sp.pick_questions(cg_bad, {"n-6": irr}, creq, r_irr) == [])
-expect("звіт: «на вимоги не впливає», без 95%",
-       "на вимоги плану не впливає" in sp.attack_report(cg_bad["n-6"], irr, r_irr)
-       and "95%" not in sp.attack_report(cg_bad["n-6"], irr, r_irr))
+expect("питань із суперечливої атаки не ставимо", sp.pick_questions(cg_bad, {"n-6": irr}, creq, r_irr) == [])
+rep_bad = sp.attack_report(cg_bad["n-6"], irr, r_irr)
+expect("звіт: «Не перевірено» з апріорним q, без «не впливає» і без 95%",
+       "Не перевірено" in rep_bad and "q = 0.9" in rep_bad
+       and "на вимоги плану не впливає" not in rep_bad and "95%" not in rep_bad, rep_bad[:300])
+
+# справжній контекст (ні serves, ні залежних вузлів, роль не PREMISE): «не впливає» приймається
+ctx = sp.parse_attack('{"analysis": "Не впливає на прибуток.", "relevance": "NONE", "node_role": "OBSTACLE"}',
+                      cg["n-6"], linked=sp.requirement_links(cg, "n-6"))
+expect("контекст: relevance NONE приймається без попереджень",
+       ctx["relevance"] == "NONE" and not ctx["relevance_conflict"] and ctx["warnings"] == [], str(ctx["warnings"]))
+rep_ctx = sp.attack_report(cg["n-6"], ctx, sp.run_sieve(cg, {"n-6": ctx}, "2026-11-28T04:00:00Z", requirements=creq))
+expect("звіт контексту: «не впливає», у P(успіх) не входить",
+       "на вимоги плану не впливає" in rep_ctx and "у P(успіх) не входить" in rep_ctx, rep_ctx[:300])
+
+print("\nP15b. «Не впливає» для опори плану (регресія redteam_n-1: фото стану й облік застав)")
+r1req, g1, _ = normalize_graph({
+    "requirements": [{"id": "R1", "text": "Прокат без збитків від спорів з клієнтами", "priority": "MUST"}],
+    "nodes": [{"node_id": "n-1", "statement": "Фото стану при видачі й поверненні та облік застав "
+               "окупаються з першого спору.", "serves": [], "q": 0.6,
+               "quantities": [{"metric": "break_even_disputes", "comparator": "==", "value": 1,
+                               "unit": "disputes"}]},
+              {"node_id": "n-2", "statement": "Спори з клієнтами вирішуються на нашу користь", "serves": ["R1"],
+               "q": 0.7, "requires": ["n-1"]}]})
+expect("requirement_links: n-1 впливає на R1 через n-2", sp.requirement_links(g1, "n-1") == {"R1": ["n-2"]},
+       str(sp.requirement_links(g1, "n-1")))
+pr1 = sp.attack_prompt("x", r1req, g1["n-1"], graph=g1)
+expect("запит атаки показує зв'язок через залежний вузол і забороняє NONE для опори",
+       "R1 (через n-2)" in pr1 and '"node_role": "PREMISE"' in pr1 and "лише \"DIRECT\"" in pr1, pr1[-1200:-900])
+raw_n1 = ('{"analysis": "Твердження не впливає на виконання жодної з вимог плану, тому згідно з правилом 10 '
+          'воно не підлягає атаці.", "relevance": "NONE", "node_role": "PREMISE", "claim_holds": "UNCLEAR", '
+          '"p_attack": null, "mutation": null}')
+a_n1 = sp.parse_attack(raw_n1, g1["n-1"], ["R1"], sp.requirement_links(g1, "n-1"))
+expect("n-1: «не впливає» відхилено — і через граф, і через роль «опора плану»",
+       a_n1["relevance"] == "DIRECT" and "передумова для R1 через n-2" in a_n1["relevance_conflict"]
+       and "опора плану" in a_n1["relevance_conflict"], a_n1["relevance_conflict"])
+run_n1 = sp.run_sieve(g1, {"n-1": a_n1}, "2026-12-01T22:00:00Z", requirements=r1req)
+expect("n-1: у P(успіх) лишається апріорне q (0.6 × 0.7), вузол не викинуто",
+       near(run_n1.p_start, 0.6 * 0.7) and "n-1" in run_n1.graph_n, f"{run_n1.p_start:.3f}")
+rep_n1 = sp.attack_report(g1["n-1"], a_n1, run_n1)
+expect("n-1: звіт каже «Не перевірено … q = 0.6», а не «у P(успіх) не враховано»",
+       "Не перевірено" in rep_n1 and "q = 0.6" in rep_n1 and "не враховано" not in rep_n1, rep_n1[:400])
+solo = sp.parse_attack('{"analysis": "x", "relevance": "NONE", "node_role": "PREMISE"}', {"node_id": "n-9"})
+expect("роль PREMISE сама по собі не дає прийняти «не впливає» (граф без serves)",
+       solo["relevance"] == "DIRECT" and "опора плану" in solo["relevance_conflict"])
 pr = sp.attack_prompt("x", creq, cg["n-1"])
 expect("правила: власне життя — факт, неважливе ≠ хибне, ризики лише з тексту",
        "про власне життя" in pr and "Неважливе — не те саме, що хибне" in pr and "розпорошення уваги" in pr

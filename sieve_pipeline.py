@@ -205,8 +205,22 @@ def user_constraints(requirements: list) -> list:
     return [(r["id"], c) for r in requirements if r.get("source") == "USER_STATED" for c in r.get("criteria", [])]
 
 
-def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = "", answers=None) -> str:
-    """answers: [(питання, відповідь)] — відповіді користувача про його власні обставини."""
+def requirement_links(graph: dict, nid: str) -> dict:
+    """Через які вузли твердження nid впливає на вимоги: {requirement_id: [node_id, ...]}.
+    Враховує і власні serves, і serves усіх вузлів, що (транзитивно) потребують nid.
+    Порожньо — граф не пов'язує вузол з жодною вимогою."""
+    out = {}
+    for other, n in (graph or {}).items():
+        if nid in _ancestors(graph, other):
+            for rid in n.get("serves", []):
+                out.setdefault(rid, []).append(other)
+    return {rid: sorted(v) for rid, v in sorted(out.items())}
+
+
+def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = "", answers=None,
+                  graph=None) -> str:
+    """answers: [(питання, відповідь)] — відповіді користувача про його власні обставини.
+    graph: граф плану — щоб показати, на які вимоги вузол впливає через залежні від нього вузли."""
     reqs = "\n".join(
         f"- {r['id']} [{r['priority']}] {r['text']}"
         + (f" (критерії: {'; '.join(_fmt_q(c) for c in r['criteria'])})" if r.get("criteria") else "")
@@ -214,7 +228,12 @@ def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = 
     qs = "; ".join(_fmt_q(q) for q in node.get("quantities", [])) or "немає"
     origin = ("прямо з тексту гіпотези" if node.get("source") == "USER_STATED"
               else "виведено моделлю, у тексті дослівно немає — перевір, чи план справді це передбачає")
-    serves = ", ".join(node.get("serves", [])) or "жодній"
+    serves = ", ".join(node.get("serves", [])) or "жодній напряму"
+    via = {rid: [n for n in ns if n != node["node_id"]]
+           for rid, ns in requirement_links(graph, node["node_id"]).items()} if graph else {}
+    via = "; ".join(f"{rid} (через {', '.join(ns)})" for rid, ns in via.items() if ns)
+    if via:
+        serves += f"\nЄ передумовою для вузлів, що обслуговують вимоги: {via}"
     metrics = "; ".join(f'"{q["metric"]}" {q["comparator"]} ({q["unit"] or "без одиниць"})'
                         for q in node.get("quantities", [])) or "немає (лише умови або DROP)"
     fixed = "; ".join(f"{rid}: {_fmt_q(c)}" for rid, c in user_constraints(requirements)) or "немає"
@@ -267,6 +286,9 @@ def attack_prompt(hypothesis: str, requirements: list, node: dict, focus: str = 
    p_attack — ризик, що ПЛАН через цей вузол не спрацює, а не що людина сказала неправду.
 10. Якщо твердження не впливає на жодну вимогу, не атакуй його: "relevance": "NONE", p_attack null,
     mutation null, і одним реченням поясни чому. Неважливе — не те саме, що хибне.
+    Але "relevance" — лише "DIRECT", якщо твердження обслуговує вимогу напряму або через залежні
+    вузли (див. вище), або якщо плану потрібно, щоб воно було правдою ("node_role": "PREMISE").
+    Таке твердження атакуй повністю, з p_attack: застосунок відхилить «не впливає» для опори плану.
 11. Кожен ризик має спиратися на гіпотезу, вимоги або відповіді користувача. Ризик, якого там немає
     («розпорошення уваги», «зайві поїздки»), — це припущення: пиши його в "assumptions", а не як факт.
     Не пиши «гарантовано», «неможливо», «єдиний варіант», якщо це не випливає з розрахунку.
@@ -397,16 +419,33 @@ def _requirement_issue(raw, requirement_ids, warnings):
     return {"requirement_id": rid, "issue": issue}
 
 
-def parse_attack(raw: str, node: dict, requirement_ids=None) -> dict:
+def relevance_conflict(node: dict, role, linked=None) -> str:
+    """Чому відповідь «не впливає» (relevance NONE) не можна прийняти; порожньо — можна.
+    Опора плану, вузол з serves або передумова вузла, що обслуговує вимогу, — не контекст."""
+    why = []
+    if node.get("serves"):
+        why.append(f"граф каже, що вузол обслуговує {', '.join(node['serves'])}")
+    via = {rid: [n for n in ns if n != node.get("node_id")] for rid, ns in (linked or {}).items()}
+    via = "; ".join(f"{rid} через {', '.join(ns)}" for rid, ns in via.items() if ns)
+    if via:
+        why.append(f"вузол — передумова для {via}")
+    if role == "PREMISE":
+        why.append(f"сам Red Team назвав вузол «{ROLE_UA['PREMISE']}»")
+    return ("Red Team відповів «на вимоги не впливає», але " + "; ".join(why)) if why else ""
+
+
+def parse_attack(raw: str, node: dict, requirement_ids=None, linked=None) -> dict:
     """Відповідь Red Team -> {analysis, assumptions, p_attack, mutation, warnings, ...}. Не кидає винятків.
-    requirement_ids: id вимог плану — щоб відкинути зауваження до неіснуючої вимоги."""
+    requirement_ids: id вимог плану — щоб відкинути зауваження до неіснуючої вимоги.
+    linked: requirement_links(graph, node_id) — щоб не прийняти «не впливає» для передумови плану."""
     warnings = []
     try:
         data = extract_json(raw)
     except Exception:
         text = re.sub(r"<think>[\s\S]*?</think>", "", raw or "").strip()
         return {"analysis": text, "assumptions": [], "p_attack": None, "mutation": None, "questions": [],
-                "relevance": "DIRECT", "node_role": None, "claim_holds": None, "stance_conflict": "",
+                "relevance": "DIRECT", "relevance_conflict": "",
+                "node_role": None, "claim_holds": None, "stance_conflict": "",
                 "facts": [], "requirement_issue": None, "alternatives": [],
                 "warnings": ["відповідь не JSON — показано як текст, мутації немає"],
                 "arithmetic_errors": check_arithmetic(text)}
@@ -415,14 +454,18 @@ def parse_attack(raw: str, node: dict, requirement_ids=None) -> dict:
         p = min(0.95, max(0.05, p))        # LLM-оцінка (T4): не даємо їй закрити чи підтвердити атаку
     except (TypeError, ValueError):
         p = None
-    relevance = "NONE" if str(data.get("relevance", "")).strip().upper() == "NONE" else "DIRECT"
-    if relevance == "NONE":
-        if node.get("serves"):
-            warnings.append(f"Red Team вважає твердження неважливим, але граф каже, що воно обслуговує "
-                            f"{', '.join(node['serves'])} — перевірте; ризик для нього не рахується")
-        p, data = None, {**data, "mutation": None}   # неважливе ≠ хибне: без p_attack і мутації
     role = str(data.get("node_role", "")).strip().upper()
     role = role if role in ROLES else None
+    relevance = "NONE" if str(data.get("relevance", "")).strip().upper() == "NONE" else "DIRECT"
+    rel_conflict = relevance_conflict(node, role, linked) if relevance == "NONE" else ""
+    if relevance == "NONE":
+        # неважливе ≠ хибне: без p_attack і мутації. Якщо ж «неважливе» — опора плану, відповідь
+        # суперечлива: вузол лишається в плані як НЕПЕРЕВІРЕНИЙ, а не як «не впливає».
+        p, data = None, {**data, "mutation": None}
+        if rel_conflict:
+            relevance = "DIRECT"
+            warnings.append(rel_conflict + " — вузол не перевірено: ризик не оцінено, у P(успіх) лише "
+                            "апріорна оцінка моделі")
     holds = str(data.get("claim_holds", "")).strip().upper()
     holds = holds if holds in HOLDS else None
     mut = data.get("mutation")
@@ -464,7 +507,7 @@ def parse_attack(raw: str, node: dict, requirement_ids=None) -> dict:
     if conflict:
         warnings.append(conflict)
     return {"analysis": analysis, "assumptions": assumptions, "p_attack": p, "mutation": clean,
-            "questions": questions, "relevance": relevance,
+            "questions": questions, "relevance": relevance, "relevance_conflict": rel_conflict,
             "node_role": role, "claim_holds": holds, "stance_conflict": conflict, "facts": facts,
             "requirement_issue": _requirement_issue(data.get("requirement_issue"), requirement_ids, warnings),
             "alternatives": alternatives,
@@ -716,7 +759,7 @@ def pick_questions(graph: dict, attacks: dict, requirements, run: SieveRun, limi
     qs = [dict(q, impact=None) for q in (run.questions or [])]
     personal = []
     for nid, a in attacks.items():
-        if a.get("relevance") == "NONE" or nid not in plan_nodes(graph):
+        if a.get("relevance") == "NONE" or a.get("relevance_conflict") or nid not in plan_nodes(graph):
             continue                       # питання про те, що на мету не впливає, — зайва праця для людини
         for text in a.get("questions") or []:
             personal.append({"id": question_id(nid, text), "kind": "PERSONAL_FACT", "node_id": nid,
@@ -815,8 +858,14 @@ def attack_report(node: dict, attack: dict, run) -> str:
     L = [f"# Атака на {nid}", "", f"**Твердження:** {node['statement']}", f"**Походження:** {origin}"]
     if node.get("quantities"):
         L.append("**Параметри:** " + "; ".join(_fmt_q(q) for q in node["quantities"]))
+    in_p = run is not None and nid in plan_nodes(run.graph_n or {}) and node.get("q") is not None
+    prior = (f"у P(успіх) входить лише апріорна оцінка моделі q = {node['q']:g}" if in_p
+             else "у P(успіх) не входить")
     if attack.get("relevance") == "NONE":
-        L.append("**Red Team:** на вимоги плану не впливає — не атаковано, у P(успіх) не враховано")
+        L.append(f"**Red Team:** на вимоги плану не впливає — не атаковано; ризик Red Team не рахується, {prior}")
+    elif attack.get("relevance_conflict"):
+        L.append(f"**⚠️ Не перевірено:** {attack['relevance_conflict']}. Ризик не оцінено, {prior}. "
+                 "Повторіть атаку на цей вузол.")
     elif attack.get("p_attack") is not None:
         L.append(f"**Ризик для плану через цей вузол (оцінка LLM, T4):** {attack['p_attack'] * 100:.0f}%")
     if attack.get("node_role") or attack.get("claim_holds"):

@@ -11,7 +11,8 @@ import truth_seeker_fidelity as fid
 from sieve_pipeline import (apply_mutation, attack_order, attack_prompt, consent_from_answers,
                             context_nodes, mark_constraints, pick_questions, attack_report, classify_prompt, condition_conflicts, confirm,
                             conflicts_prompt, describe_mutation, extract_json, judge_verdicts_from, normalize_graph,
-                            parse_attack, parse_classification, parse_conflicts, requirement_conflicts, run_sieve,
+                            parse_attack, parse_classification, parse_conflicts, plan_nodes, requirement_conflicts,
+                            requirement_links, run_sieve,
                             HOLDS_UA, ROLE_UA)
 
 st.set_page_config(page_title="Sieve Engine: Workbench", page_icon="⚖️", layout="wide")
@@ -142,14 +143,15 @@ def attack_node(state, nid):
     node = state["graph_0"][nid]
     answers = state.setdefault("answers", {}).get(nid, [])
     req_ids = [r["id"] for r in state["requirements"]]
+    linked = requirement_links(state["graph_0"], nid)
 
     def ask(focus):
         raw = call_llm(
             [{"role": "system", "content": SYS_RED},
              {"role": "user", "content": attack_prompt(state["hypothesis"], state["requirements"], node,
-                                                       focus, answers=answers)}],
+                                                       focus, answers=answers, graph=state["graph_0"])}],
             model=attack_model, temperature=temperature, json_mode=True)
-        return parse_attack(raw, node, req_ids)
+        return parse_attack(raw, node, req_ids, linked)
 
     try:
         focus = state.get("focus", "")
@@ -159,6 +161,13 @@ def attack_node(state, nid):
             retry = ask((focus + "\n" if focus else "") + "Попередня відповідь відхилена: "
                         + result["stance_conflict"] + ". Узгодь p_attack з node_role і claim_holds.")
             if not retry.get("stance_conflict"):
+                result = retry
+        if result.get("relevance_conflict"):
+            # «не впливає» для опори плану — одна повторна спроба з поясненням, чому це не так
+            retry = ask((focus + "\n" if focus else "") + "Попередня відповідь відхилена: "
+                        + result["relevance_conflict"] + ". Це твердження впливає на план: атакуй його, "
+                        "\"relevance\": \"DIRECT\", з p_attack.")
+            if not retry.get("relevance_conflict") and not retry.get("stance_conflict"):
                 result = retry
         state["attacks"][nid] = result
     except Exception as err:
@@ -187,9 +196,10 @@ def reattack_changed(state, nids) -> int:
                          state["hypothesis"], state["requirements"], new,
                          "Це твердження вже виправлено після попередньої атаки. Оціни, чи воно тепер реалістичне "
                          "і чи числа відповідають умовам; mutation постав null.",
-                         answers=state.get("answers", {}).get(nid, []))}],
+                         answers=state.get("answers", {}).get(nid, []), graph=state["graph_0"])}],
                     model=verify_model, temperature=temperature, json_mode=True)
-                state["reattacks"][nid] = parse_attack(raw_re, new, [r["id"] for r in state["requirements"]])
+                state["reattacks"][nid] = parse_attack(raw_re, new, [r["id"] for r in state["requirements"]],
+                                                       requirement_links(state["graph_0"], nid))
                 done += 1
             except Exception as err:
                 log("warning", f"⚠️ Повторна атака на {nid} не вдалася: {type(err).__name__}")
@@ -396,6 +406,10 @@ if btn_run_analysis:
             if not node_ids:
                 log("warning", "⚠️ Жодного вузла не атаковано: граф містить лише ваші обмеження. "
                                "Висновок сита нічого не перевіряє — опишіть, ЯК ви плануєте досягти мети.")
+            unchecked = [n for n, a in state["attacks"].items() if a.get("relevance_conflict")]
+            if unchecked:
+                log("warning", f"⚠️ Не перевірено (Red Team назвав опору плану неважливою): {', '.join(unchecked)}. "
+                               "Їхня довіра — лише апріорна оцінка моделі.")
             n_mut = sum(1 for a in state["attacks"].values() if a.get("mutation"))
             log("success", f"✅ Red Team: {len(node_ids)} атак, {n_mut} запропонованих мутацій.")
             state["reattacks"] = {}
@@ -640,8 +654,14 @@ if st.session_state.analysis_complete and state and state.get("sieve"):
                 st.markdown(f"**Твердження:** {node['statement']}")
                 if node.get("source") != "USER_STATED":
                     st.caption("🔎 Виведено моделлю: у вашому тексті цього немає. Перевірте, чи план справді це передбачає.")
+                prior = (f"у P(успіх) входить лише апріорна оцінка моделі q = {node['q']:g}"
+                         if nid in plan_nodes(state["graph_0"]) and node.get("q") is not None
+                         else "у P(успіх) не входить")
                 if a.get("relevance") == "NONE":
-                    st.caption("📎 Red Team: на вимоги плану не впливає — не атаковано, у P(успіх) не враховано.")
+                    st.caption(f"📎 Red Team: на вимоги плану не впливає — не атаковано; ризик не рахується, {prior}.")
+                elif a.get("relevance_conflict"):
+                    st.warning(f"⚠️ Не перевірено: {a['relevance_conflict']}. Ризик не оцінено, {prior}. "
+                               "Повторіть атаку на цей вузол.")
                 elif a.get("p_attack") is not None:
                     st.caption(f"Ризик для плану через цей вузол (оцінка LLM, T4): {a['p_attack'] * 100:.0f}%")
                 if a.get("node_role") or a.get("claim_holds"):
