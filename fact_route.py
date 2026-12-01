@@ -14,6 +14,7 @@
     claim_verdict(evidence)                             : L9-вердикт по кластерах доменів
     math_expression(text) / math_verdict(m)             : арифметична рівність — рахується, а не шукається
     check_claim(claim, search, fetch)                   : увесь шлях для одного твердження
+    fact_summary(checks) / fact_report(...)             : підсумок і Markdown-звіт
 """
 import html
 import re
@@ -127,13 +128,20 @@ def evidence_prompt(claim: dict) -> str:
 {{"sources": [{{"url": "...", "title": "...", "quote": "дослівне речення", "stance": "SUPPORTS"}}]}}"""
 
 
-def gemini_search(api_key: str, model: str, prompt: str, post=None, timeout=120) -> dict:
-    """Interactions API Gemini з інструментом google_search. Повертає сирий JSON відповіді."""
+def gemini_search(api_key: str, model: str, prompt: str, post=None, timeout=120, retries=1) -> dict:
+    """Interactions API Gemini з інструментом google_search. Повертає сирий JSON відповіді.
+    Пошук із міркуванням іноді не вкладається в timeout — тоді повторюємо (retries разів)."""
     import requests
     post = post or requests.post
-    r = post(INTERACTIONS_URL, timeout=timeout,
-             headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-             json={"model": model, "input": prompt, "tools": [{"type": "google_search"}]})
+    for attempt in range(retries + 1):
+        try:
+            r = post(INTERACTIONS_URL, timeout=timeout,
+                     headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                     json={"model": model, "input": prompt, "tools": [{"type": "google_search"}]})
+            break
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, TimeoutError):
+            if attempt == retries:
+                raise
     if r.status_code != 200:
         raise RuntimeError(f"Gemini search {r.status_code}: {r.text[:500]}")
     return r.json()
@@ -207,15 +215,35 @@ def verify_quote(url: str, quote: str, fetch) -> dict:
     try:
         final_url, body = fetch(url)
     except Exception as e:
-        return {"verified": False, "reason": f"сторінку не завантажено ({type(e).__name__})"}
+        return {"verified": False, "reason": fetch_error_reason(e)}
     if _squash(quote) in _squash(page_text(body)):
         return {"verified": True, "reason": "цитату знайдено на сторінці", "final_url": final_url}
     return {"verified": False, "reason": "цитати на сторінці немає", "final_url": final_url}
 
 
+def fetch_error_reason(e: Exception) -> str:
+    """Зрозуміла причина, чому сторінку не завантажено (з кодом HTTP, якщо він є)."""
+    code = getattr(getattr(e, "response", None), "status_code", None)
+    if code in (401, 403, 429):
+        return f"сторінку не завантажено (HTTP {code}: сайт не пускає автоматичні запити)"
+    if code:
+        return f"сторінку не завантажено (HTTP {code})"
+    if "timeout" in type(e).__name__.lower():
+        return "сторінку не завантажено (час очікування вичерпано)"
+    return f"сторінку не завантажено ({type(e).__name__})"
+
+
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/131.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en,uk;q=0.8",
+}
+
+
 def http_fetch(url: str, timeout=15, max_bytes=3_000_000):
     import requests
-    r = requests.get(url, timeout=timeout, headers={"User-Agent": "Mozilla/5.0 SieveFactCheck"},
+    r = requests.get(url, timeout=timeout, headers=BROWSER_HEADERS,
                      stream=True, allow_redirects=True)
     r.raise_for_status()
     body = r.raw.read(max_bytes, decode_content=True)
@@ -261,3 +289,51 @@ def check_claim(claim: dict, search, fetch) -> ClaimCheck:
         e.update(verify_quote(e["url"], e["quote"], fetch))
     verdict, p_false = claim_verdict(evidence)
     return ClaimCheck(claim, verdict, p_false, evidence, warnings)
+
+
+# ==================== 5. Звіт ====================
+VERDICT_ORDER = ("СПРОСТОВАНО", "ПІДТВЕРДЖЕНО", "НЕДОСТАТНЬО ДОКАЗІВ", "ПОМИЛКА ПОШУКУ", "НЕ ПЕРЕВІРЯЄТЬСЯ")
+STANCE_UA = {"SUPPORTS": "підтверджує", "REFUTES": "спростовує", "UNCLEAR": "не вирішує"}
+
+
+def fact_summary(checks: list) -> dict:
+    """{вердикт: кількість} у порядку VERDICT_ORDER, лише ненульові."""
+    counts = {}
+    for c in checks:
+        counts[c.verdict] = counts.get(c.verdict, 0) + 1
+    order = list(VERDICT_ORDER) + [v for v in counts if v not in VERDICT_ORDER]
+    return {v: counts[v] for v in order if v in counts}
+
+
+def fact_report(text: str, checks: list, model: str, created: str, warnings=()) -> str:
+    """Markdown-звіт гілки фактів: підсумок, далі кожне твердження з джерелами і причинами."""
+    lines = ["# Sieve: перевірка фактів", "", f"Створено: {created}  ", f"Пошук: Google Search у {model}", "",
+             "## Вхідний текст", "", "> " + text.strip().replace("\n", "\n> "), "", "## Підсумок", ""]
+    for v, n in fact_summary(checks).items():
+        lines.append(f"- {v}: {n}")
+    n_ver = sum(1 for c in checks for e in c.evidence if e.get("verified"))
+    n_ev = sum(len(c.evidence) for c in checks)
+    lines += ["", f"Цитат від джерел: {n_ev}, з них знайдено на сторінках: {n_ver}. Доказом рахується лише "
+              "цитата, яку застосунок сам знайшов на сторінці; для вердикту потрібні щонайменше 3 незалежні "
+              "домени (поріг не калібровано).", ""]
+    if warnings:
+        lines += ["## Попередження розбору", ""] + [f"- {w}" for w in warnings] + [""]
+    lines += ["## Твердження", ""]
+    for c in checks:
+        cl = c.claim
+        p = f" · P(хибне) {c.p_false * 100:.0f}%" if c.p_false is not None else ""
+        lines += [f"### {cl['claim_id']}: {cl['statement']}", "", f"**{c.verdict}**{p} · тип: {cl['kind']}", ""]
+        if cl.get("source_quote"):
+            lines.append(f"Фрагмент тексту: «{cl['source_quote']}»"
+                         + ("" if cl.get("quote_in_text") else " (цього формулювання у тексті немає)"))
+            lines.append("")
+        for w in c.warnings:
+            lines.append(f"- ℹ️ {w}")
+        for e in c.evidence:
+            mark = "цитату знайдено на сторінці" if e.get("verified") else e.get("reason", "не перевірено")
+            lines.append(f"- {STANCE_UA.get(e['stance'], e['stance'])} · [{e.get('title') or e['domain']}]"
+                         f"({e['url']}) · {mark}  \n  «{e.get('quote', '')}»")
+        if cl["kind"] == "FACT" and not c.evidence and c.verdict != "ПОМИЛКА ПОШУКУ":
+            lines.append("- Джерел, які пройшли перевірку, немає.")
+        lines.append("")
+    return "\n".join(lines)

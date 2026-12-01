@@ -247,7 +247,9 @@ def run_fact_branch(user_hypothesis):
                             c, lambda prompt: fr.gemini_search(KEYS["gemini"], search_model, prompt), fr.http_fetch))
                     except Exception as e:
                         checks.append(fr.ClaimCheck(c, "ПОМИЛКА ПОШУКУ", None, [], [f"{type(e).__name__}: {e}"]))
-            st.session_state.fact_state = {"claims": claims, "checks": checks, "model": search_model}
+            st.session_state.fact_state = {
+                "claims": claims, "checks": checks, "model": search_model, "text": user_hypothesis,
+                "warnings": cw, "created": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")}
             n_math = sum(c["kind"] == fr.MATH for c in claims)
             n_checked = len(to_check) + n_math
             summary = (f"Тверджень: {len(claims)}, перевірено: {n_checked}"
@@ -296,13 +298,14 @@ if btn_run_analysis:
                 log("info", "🔎 Схоже, це твердження про факти, а не план — перевіряю їх за джерелами. "
                             + (cls.get("reason") or ""))
             elif cls["kind"] != "PLAN":
-                is_plan = False
-                label = {"QUESTION": "питання", "FACT_CLAIM": "твердження про факт"}.get(cls["kind"], "не план")
-                log("warning", f"🟡 Схоже, це {label}, а не план. Сито перевіряє плани: мету і спосіб її досягти. "
-                               + (cls.get("reason") or ""))
+                # Не зупиняємось мовчки: без мети і способу план не перевірити, але твердження в тексті — можна
+                is_plan, go_facts = False, True
+                label = {"QUESTION": "питання"}.get(cls["kind"], "текст без мети і способу її досягти")
+                log("warning", f"🟡 Схоже, це {label}, тож як план сито його не перевіряє. "
+                               + (cls.get("reason") or "") + " Перевіряю твердження в тексті за джерелами.")
                 if cls.get("reformulation"):
-                    log("info", f"💡 Спробуйте так: {cls['reformulation']}")
-                log("caption", "Якщо це все ж план або факти, виберіть режим «План» чи «Факти» і запустіть ще раз.")
+                    log("info", f"💡 Щоб перевірити як план, переформулюйте, напр.: {cls['reformulation']}")
+                log("caption", "Якщо це все ж план, виберіть режим «План» і запустіть ще раз.")
 
         if go_facts:
             run_fact_branch(user_hypothesis)
@@ -456,6 +459,15 @@ if facts_state:
                "поріг не калібровано.")
     icon = {"ПІДТВЕРДЖЕНО": "✅", "СПРОСТОВАНО": "❌", "НЕДОСТАТНЬО ДОКАЗІВ": "🟡",
             "НЕ ПЕРЕВІРЯЄТЬСЯ": "⚪", "ПОМИЛКА ПОШУКУ": "⚠️"}
+    summary = fr.fact_summary(facts_state["checks"])
+    if summary:
+        st.markdown("**Підсумок:** " + " · ".join(f"{icon.get(v, '')} {v.lower()}: {n}" for v, n in summary.items()))
+    if summary.get("ПОМИЛКА ПОШУКУ"):
+        st.caption("⚠️ Для частини тверджень пошук не відповів (навіть після повтору). Запустіть ще раз — "
+                   "або оберіть швидшу модель Gemini у панелі «Перевірка змінених тверджень».")
+    st.download_button("📥 Завантажити звіт перевірки фактів", key="dl_facts", file_name="sieve_facts.md",
+                       data=fr.fact_report(facts_state.get("text", ""), facts_state["checks"], facts_state["model"],
+                                           facts_state.get("created", ""), facts_state.get("warnings", ())))
     for chk in facts_state["checks"]:
         c = chk.claim
         p = f" · P(хибне) {chk.p_false * 100:.0f}%" if chk.p_false is not None else ""
