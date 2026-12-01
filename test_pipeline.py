@@ -228,6 +228,17 @@ except ValueError as e:
     expect("без мети → NoRequirementsError (застосунок у режимі «Автоматично» перевіряє текст як факти)",
            isinstance(e, sp.NoRequirementsError))
 
+try:
+    normalize_graph({"requirements": [{"id": "R1", "text": "Клієнтів легко знайти на DoneDeal", "priority": "MUST",
+                                       "criteria": []}]}, "Клієнтів легко знайти на DoneDeal.")
+    e_ = None
+except ValueError as e:
+    e_ = e
+expect("лише вимоги без вузлів → NoNodesError (застосунок повторює запит з поясненням)",
+       isinstance(e_, sp.NoNodesError) and not isinstance(e_, sp.NoRequirementsError), repr(e_))
+expect("пояснення для повтору вимагає перенести твердження у nodes",
+       '"nodes"' in sp.NO_NODES_RETRY and "source_quote" in sp.NO_NODES_RETRY)
+
 print("\nP11. Походження тверджень і звіт атаки")
 rq2, nd2, _ = normalize_graph({
     "requirements": [{"id": "R1", "text": "B2 за 3 міс", "priority": "MUST", "source": "USER_STATED",
