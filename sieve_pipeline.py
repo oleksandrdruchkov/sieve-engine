@@ -23,6 +23,10 @@ import truth_seeker_l9 as l9
 import truth_seeker_materialize as tm
 
 
+class NoRequirementsError(ValueError):
+    """У тексті немає мети чи обмежень плану: застосунок може перевірити текст як факти."""
+
+
 def extract_json(raw_text: str):
     """Дістає JSON-об'єкт з відповіді LLM: прибирає <think>, огорожі, текст до/після."""
     text = re.sub(r"<think>[\s\S]*?</think>", "", raw_text or "").strip()
@@ -188,7 +192,7 @@ def normalize_graph(data: dict, hypothesis=None):
         node["node_hash"] = fid.node_hash(node)
 
     if not reqs:
-        raise ValueError("У тексті не знайдено мети чи обмежень плану (requirements порожній). "
+        raise NoRequirementsError("У тексті не знайдено мети чи обмежень плану (requirements порожній). "
                          "Сито перевіряє плани: сформулюйте, чого хочете досягти і за яких умов.")
     if not nodes:
         raise ValueError("Модель не виділила жодного вузла (nodes порожній).")
