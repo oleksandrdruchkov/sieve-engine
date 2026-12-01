@@ -225,6 +225,8 @@ try:
     normalize_graph({"requirements": [], "nodes": [{"statement": "x"}]})
 except ValueError as e:
     expect("текст помилки підказує сформулювати мету", "сформулюйте, чого хочете досягти" in str(e), str(e))
+    expect("без мети → NoRequirementsError (застосунок у режимі «Автоматично» перевіряє текст як факти)",
+           isinstance(e, sp.NoRequirementsError))
 
 print("\nP11. Походження тверджень і звіт атаки")
 rq2, nd2, _ = normalize_graph({

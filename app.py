@@ -12,7 +12,7 @@ from sieve_pipeline import (apply_mutation, attack_order, attack_prompt, consent
                             context_nodes, mark_constraints, pick_questions, attack_report, classify_prompt, condition_conflicts, confirm,
                             conflicts_prompt, describe_mutation, extract_json, judge_verdicts_from, normalize_graph,
                             parse_attack, parse_classification, parse_conflicts, plan_nodes, requirement_conflicts,
-                            requirement_links, run_sieve,
+                            requirement_links, run_sieve, NoRequirementsError,
                             HOLDS_UA, ROLE_UA)
 
 st.set_page_config(page_title="Sieve Engine: Workbench", page_icon="⚖️", layout="wide")
@@ -217,6 +217,52 @@ def compute_sieve(state):
         log("code", traceback.format_exc())
 
 
+def run_fact_branch(user_hypothesis):
+    """Гілка фактів: твердження з присудком -> пошук -> перевірка цитат на сторінках -> вердикт L9."""
+    if not KEYS["gemini"]:
+        log("error", "❌ Для перевірки фактів потрібен GEMINI_API_KEY: пошук джерел іде через Google Search у Gemini.")
+    else:
+        search_model = verify_model[1] if verify_model[0] == "gemini" else MODELS["gemini"][0]
+        raw_cl = ""
+        try:
+            with st.spinner("⏳ Розкладаю текст на твердження..."):
+                raw_cl = call_llm([{"role": "system", "content": "Ти аналітик тверджень. Тільки валідний JSON."},
+                                   {"role": "user", "content": fr.claims_prompt(user_hypothesis)}],
+                                  model=active_model, temperature=0.0, json_mode=True)
+                claims, cw = fr.parse_claims(raw_cl, user_hypothesis)
+            for w in cw:
+                log("warning", f"⚠️ {w}")
+            facts = [c for c in claims if c["kind"] == "FACT"]
+            if len(facts) > int(max_nodes):
+                log("warning", f"⚠️ Фактів {len(facts)}, перевіряю перші {int(max_nodes)} (ліміт вузлів).")
+            to_check = {c["claim_id"] for c in facts[: int(max_nodes)]}
+            checks = []
+            for i, c in enumerate(claims, 1):
+                if c["kind"] == "FACT" and c["claim_id"] not in to_check:
+                    continue
+                what = "Рахую" if c["kind"] == fr.MATH else "Шукаю джерела"
+                with st.spinner(f"⏳ {what}: {c['claim_id']} ({i}/{len(claims)})..."):
+                    try:
+                        checks.append(fr.check_claim(
+                            c, lambda prompt: fr.gemini_search(KEYS["gemini"], search_model, prompt), fr.http_fetch))
+                    except Exception as e:
+                        checks.append(fr.ClaimCheck(c, "ПОМИЛКА ПОШУКУ", None, [], [f"{type(e).__name__}: {e}"]))
+            st.session_state.fact_state = {"claims": claims, "checks": checks, "model": search_model}
+            n_math = sum(c["kind"] == fr.MATH for c in claims)
+            n_checked = len(to_check) + n_math
+            summary = (f"Тверджень: {len(claims)}, перевірено: {n_checked}"
+                       + (f" (з них обчислено: {n_math})" if n_math else "") + ".")
+            if n_checked:
+                log("success", f"✅ {summary}")
+            else:
+                log("warning", f"⚠️ {summary} Немає жодного твердження, яке можна перевірити джерелами "
+                               "чи обчисленням — див. попередження вище.")
+        except Exception as e:
+            log("error", f"❌ Помилка гілки фактів: {type(e).__name__}: {e}")
+            if raw_cl:
+                log("code", raw_cl[:3000])
+
+
 # ==================== ОСНОВНИЙ ПОТІК ====================
 if btn_run_analysis:
     st.session_state.run_log = []
@@ -258,50 +304,8 @@ if btn_run_analysis:
                     log("info", f"💡 Спробуйте так: {cls['reformulation']}")
                 log("caption", "Якщо це все ж план або факти, виберіть режим «План» чи «Факти» і запустіть ще раз.")
 
-        # ГІЛКА ФАКТІВ: твердження з присудком -> пошук -> перевірка цитат на сторінках -> вердикт L9
         if go_facts:
-            if not KEYS["gemini"]:
-                log("error", "❌ Для перевірки фактів потрібен GEMINI_API_KEY: пошук джерел іде через Google Search у Gemini.")
-            else:
-                search_model = verify_model[1] if verify_model[0] == "gemini" else MODELS["gemini"][0]
-                raw_cl = ""
-                try:
-                    with st.spinner("⏳ Розкладаю текст на твердження..."):
-                        raw_cl = call_llm([{"role": "system", "content": "Ти аналітик тверджень. Тільки валідний JSON."},
-                                           {"role": "user", "content": fr.claims_prompt(user_hypothesis)}],
-                                          model=active_model, temperature=0.0, json_mode=True)
-                        claims, cw = fr.parse_claims(raw_cl, user_hypothesis)
-                    for w in cw:
-                        log("warning", f"⚠️ {w}")
-                    facts = [c for c in claims if c["kind"] == "FACT"]
-                    if len(facts) > int(max_nodes):
-                        log("warning", f"⚠️ Фактів {len(facts)}, перевіряю перші {int(max_nodes)} (ліміт вузлів).")
-                    to_check = {c["claim_id"] for c in facts[: int(max_nodes)]}
-                    checks = []
-                    for i, c in enumerate(claims, 1):
-                        if c["kind"] == "FACT" and c["claim_id"] not in to_check:
-                            continue
-                        what = "Рахую" if c["kind"] == fr.MATH else "Шукаю джерела"
-                        with st.spinner(f"⏳ {what}: {c['claim_id']} ({i}/{len(claims)})..."):
-                            try:
-                                checks.append(fr.check_claim(
-                                    c, lambda prompt: fr.gemini_search(KEYS["gemini"], search_model, prompt), fr.http_fetch))
-                            except Exception as e:
-                                checks.append(fr.ClaimCheck(c, "ПОМИЛКА ПОШУКУ", None, [], [f"{type(e).__name__}: {e}"]))
-                    st.session_state.fact_state = {"claims": claims, "checks": checks, "model": search_model}
-                    n_math = sum(c["kind"] == fr.MATH for c in claims)
-                    n_checked = len(to_check) + n_math
-                    summary = (f"Тверджень: {len(claims)}, перевірено: {n_checked}"
-                               + (f" (з них обчислено: {n_math})" if n_math else "") + ".")
-                    if n_checked:
-                        log("success", f"✅ {summary}")
-                    else:
-                        log("warning", f"⚠️ {summary} Немає жодного твердження, яке можна перевірити джерелами "
-                                       "чи обчисленням — див. попередження вище.")
-                except Exception as e:
-                    log("error", f"❌ Помилка гілки фактів: {type(e).__name__}: {e}")
-                    if raw_cl:
-                        log("code", raw_cl[:3000])
+            run_fact_branch(user_hypothesis)
 
         # КРОК 1: Декомпозиція
         if is_plan:
@@ -361,6 +365,13 @@ if btn_run_analysis:
                     log("success", f"✅ Граф побудовано: {len(reqs)} вимог, {len(nodes)} вузлів.")
                     for w in warnings:
                         log("warning", f"⚠️ {w}")
+                except NoRequirementsError as e:
+                    if mode == "Автоматично":
+                        log("info", "🔎 У тексті немає мети чи умов плану — перевіряю його як твердження про факти.")
+                        run_fact_branch(user_hypothesis)
+                    else:
+                        log("warning", f"🟡 {e}")
+                        log("caption", "Якщо це твердження про факти, виберіть режим «Факти» і запустіть ще раз.")
                 except Exception as e:
                     log("error", f"❌ Помилка декомпозиції: {type(e).__name__}: {e}")
                     if raw:
