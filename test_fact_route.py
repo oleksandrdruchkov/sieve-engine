@@ -141,5 +141,49 @@ expect("речення з числами не вважається арифме�
        fr.math_expression("Ейфелеву вежу збудували у 1889 році") is None
        and fr.math_expression("Бюджет 500 ÷ 50 = 10 учасників") is None)
 
+print("\nF10. Повтор пошуку після таймауту")
+import requests  # noqa: E402
+calls = {"n": 0}
+def flaky(url, timeout, headers, json):
+    calls["n"] += 1
+    if calls["n"] == 1:
+        raise requests.exceptions.ReadTimeout("read timed out")
+    return R()
+expect("перший таймаут → повтор і успіх", fr.gemini_search("K", "m", "q", post=flaky) == {"steps": []} and calls["n"] == 2)
+calls["n"] = 0
+def always(url, timeout, headers, json):
+    calls["n"] += 1
+    raise requests.exceptions.ReadTimeout("read timed out")
+try:
+    fr.gemini_search("K", "m", "q", post=always, retries=1)
+    raised = False
+except requests.exceptions.ReadTimeout:
+    raised = True
+expect("після вичерпання повторів таймаут піднімається (2 спроби)", raised and calls["n"] == 2)
+
+print("F11. Причина, чому сторінку не завантажено")
+class Resp:
+    status_code = 403
+err = requests.exceptions.HTTPError("403", response=Resp())
+def forbidden(url): raise err
+r403 = fr.verify_quote("u", "a b c d e f g", forbidden)["reason"]
+expect("HTTP 403 названо з кодом", "HTTP 403" in r403 and "автоматичні" in r403, r403)
+expect("таймаут сторінки названо по-людськи",
+       "час очікування" in fr.fetch_error_reason(requests.exceptions.ReadTimeout()))
+
+print("F12. Звіт перевірки фактів")
+err_chk = fr.ClaimCheck(K["c-1"], "ПОМИЛКА ПОШУКУ", None, [], ["ReadTimeout: x"])
+checks12 = [res, norm, err_chk]
+summ = fr.fact_summary(checks12)
+expect("підсумок рахує вердикти у фіксованому порядку",
+       summ == {"НЕДОСТАТНЬО ДОКАЗІВ": 1, "ПОМИЛКА ПОШУКУ": 1, "НЕ ПЕРЕВІРЯЄТЬСЯ": 1}
+       and list(summ) == ["НЕДОСТАТНЬО ДОКАЗІВ", "ПОМИЛКА ПОШУКУ", "НЕ ПЕРЕВІРЯЄТЬСЯ"], str(summ))
+md = fr.fact_report(TEXT, checks12, "gemini-x", "2026-12-01 23:00 UTC", ["c-4: цитати немає"])
+expect("звіт містить текст, підсумок, кожне твердження, джерела з позначкою перевірки і попередження",
+       "# Sieve: перевірка фактів" in md and "> Оця схильність" in md and "- ПОМИЛКА ПОШУКУ: 1" in md
+       and md.count("### ") == 3 and "цитату знайдено на сторінці" in md and "nature.com" in md
+       and "c-4: цитати немає" in md and "ReadTimeout" in md and "Цитат від джерел: 2, з них знайдено на сторінках: 2" in md)
+expect("порожній список перевірок не ламає звіт", "## Підсумок" in fr.fact_report("t", [], "m", ""))
+
 print(f"\nПідсумок: {'усе пройдено' if not FAILS else 'ПРОВАЛИ: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)
