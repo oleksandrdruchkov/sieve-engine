@@ -225,11 +225,30 @@ def run_fact_branch(user_hypothesis):
         search_model = verify_model[1] if verify_model[0] == "gemini" else MODELS["gemini"][0]
         raw_cl = ""
         try:
-            with st.spinner("⏳ Розкладаю текст на твердження..."):
-                raw_cl = call_llm([{"role": "system", "content": "Ти аналітик тверджень. Тільки валідний JSON."},
-                                   {"role": "user", "content": fr.claims_prompt(user_hypothesis)}],
-                                  model=active_model, temperature=0.0, json_mode=True)
-                claims, cw = fr.parse_claims(raw_cl, user_hypothesis)
+            # Довгий текст розбираємо по абзацах: цілком модель часто розбирає лише початок
+            sections = fr.split_sections(user_hypothesis)
+            claims, cw, seen, next_id = [], [], set(), 1
+            for si, sec in enumerate(sections, 1):
+                with st.spinner(f"⏳ Розкладаю текст на твердження (частина {si}/{len(sections)})..."):
+                    try:
+                        raw_cl = call_llm(
+                            [{"role": "system", "content": "Ти аналітик тверджень. Тільки валідний JSON."},
+                             {"role": "user", "content": fr.claims_prompt(
+                                 user_hypothesis, None if len(sections) == 1 else sec)}],
+                            model=active_model, temperature=0.0, json_mode=True)
+                        part, w = fr.parse_claims(raw_cl, user_hypothesis, start=next_id, allow_empty=True)
+                    except Exception as e:
+                        cw.append(f"частину {si} («{sec[:60]}…») не розібрано: {type(e).__name__}")
+                        continue
+                next_id += len(part)   # id не перевикористовуються, щоб попередження вказували на своє твердження
+                for c in part:
+                    key = c["statement"].casefold()
+                    if key not in seen:
+                        seen.add(key)
+                        claims.append(c)
+                cw += w
+            if not claims:
+                raise ValueError("Модель не виділила жодного твердження.")
             for w in cw:
                 log("warning", f"⚠️ {w}")
             facts = [c for c in claims if c["kind"] == "FACT"]

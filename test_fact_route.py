@@ -204,5 +204,26 @@ expect("після завантаження домен = сайт, куди пр
        [e["domain"] for e in r13.evidence] == ["site-a.ie", "site-b.org", "site-c.com"]
        and r13.verdict == "ПІДТВЕРДЖЕНО", f"{[e['domain'] for e in r13.evidence]} {r13.verdict}")
 
+print("\nF14. Довгий текст — по абзацах; твердження з предметом")
+long = "\n".join(f"Ніша {i}. " + "Опис ніші з кількома реченнями про ринок. " * 6 for i in range(1, 9))
+secs = fr.split_sections(long, max_chars=600)
+expect("абзаци не губляться і не розрізаються; шматки ≤ ліміту",
+       "\n".join(secs).split("\n") == [x.strip() for x in long.split("\n")] and all(len(x) <= 600 for x in secs) and len(secs) > 1, str([len(x) for x in secs]))
+expect("один довгий абзац лишається цілим", fr.split_sections("а" * 2000, 600) == ["а" * 2000])
+expect("порожні рядки відкидаються", fr.split_sections("A\n\n\nB") == ["A\nB"])
+pr = fr.claims_prompt("ПОВНИЙ ТЕКСТ", "ФРАГМЕНТ")
+expect("промпт фрагмента: <section> для розбору, <context> лише для предмета, вимога самодостатності",
+       "<section>\nФРАГМЕНТ\n</section>" in pr and "<context>\nПОВНИЙ ТЕКСТ\n</context>" in pr
+       and "САМОДОСТАТНЄ" in pr and "<input>" not in pr)
+expect("промпт без фрагмента — як раніше, з <input>", "<input>\nT\n</input>" in fr.claims_prompt("T"))
+part2, w2 = fr.parse_claims(json.dumps({"claims": [
+    {"claim_id": "c-1", "statement": "Вежа", "kind": "FACT", "source_quote": "x"},
+    {"claim_id": "c-1", "statement": "У прокаті причепів гроші губляться щодня", "kind": "FACT",
+     "source_quote": "Гроші губляться щодня"}]}, ensure_ascii=False), "Прокат причепів. Гроші губляться щодня.", start=7)
+expect("id нумерує застосунок від start (дублі id моделі не заважають), попередження з тими ж id",
+       [c["claim_id"] for c in part2] == ["c-7", "c-8"] and any(w.startswith("c-7:") for w in w2), str(w2))
+expect("шматок без тверджень не є помилкою при allow_empty",
+       fr.parse_claims('{"claims": []}', "t", allow_empty=True) == ([], []))
+
 print(f"\nПідсумок: {'усе пройдено' if not FAILS else 'ПРОВАЛИ: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)
