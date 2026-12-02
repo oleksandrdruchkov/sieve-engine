@@ -185,5 +185,24 @@ expect("звіт містить текст, підсумок, кожне тве�
        and "c-4: цитати немає" in md and "ReadTimeout" in md and "Цитат від джерел: 2, з них знайдено на сторінках: 2" in md)
 expect("порожній список перевірок не ламає звіт", "## Підсумок" in fr.fact_report("t", [], "m", ""))
 
+print("\nF13. Перенаправлення пошуку не зливають різні сайти в один домен")
+RD = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/"
+txt13 = json.dumps({"sources": [
+    {"url": RD + "a", "title": "Стаття A", "quote": "one two three four five six seven", "stance": "SUPPORTS"},
+    {"url": RD + "b", "title": "Стаття B", "quote": "one two three four five six seven", "stance": "SUPPORTS"},
+    {"url": RD + "c", "title": "Стаття C", "quote": "one two three four five six seven", "stance": "SUPPORTS"}]})
+cited13 = {RD + "a": "site-a.ie", RD + "b": "Site B Blog", RD + "c": "site-c.com"}
+ev13, _ = fr.parse_evidence(txt13, cited13)
+expect("домен із назви-домену цитати; без неї — сам URL, а не vertexaisearch",
+       [e["domain"] for e in ev13] == ["site-a.ie", RD + "b", "site-c.com"], str([e["domain"] for e in ev13]))
+finals = {RD + "a": "https://www.site-a.ie/x", RD + "b": "https://site-b.org/y", RD + "c": "https://site-c.com/z"}
+search13 = lambda p: {"steps": [{"type": "model_output", "content": [{"type": "text", "text": txt13, "annotations": [
+    {"type": "url_citation", "url": u, "title": t} for u, t in cited13.items()]}]}]}  # noqa: E731
+r13 = fr.check_claim({"claim_id": "c", "statement": "s", "kind": "FACT", "search_query": "q"}, search13,
+                     lambda u: (finals[u], "<p>one two three four five six seven</p>"))
+expect("після завантаження домен = сайт, куди привело посилання; 3 сайти → ПІДТВЕРДЖЕНО",
+       [e["domain"] for e in r13.evidence] == ["site-a.ie", "site-b.org", "site-c.com"]
+       and r13.verdict == "ПІДТВЕРДЖЕНО", f"{[e['domain'] for e in r13.evidence]} {r13.verdict}")
+
 print(f"\nПідсумок: {'усе пройдено' if not FAILS else 'ПРОВАЛИ: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)

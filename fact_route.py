@@ -167,6 +167,19 @@ def _host(url: str) -> str:
     return urlparse(url).netloc.lower().removeprefix("www.")
 
 
+REDIRECT_HOSTS = ("vertexaisearch.cloud.google.com",)
+
+
+def _is_redirect(url: str) -> bool:
+    return _host(url) in REDIRECT_HOSTS
+
+
+def _domain_like(title: str) -> str:
+    """Назва цитати в пошуку Gemini часто — сам домен («arxiv.org»). Інакше порожньо."""
+    t = (title or "").strip().lower().removeprefix("www.")
+    return t if re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", t) else ""
+
+
 def _same_source(a: str, b: str) -> bool:
     """URL з анотацій пошуку часто є перенаправленням; збіг за доменом + шляхом або точний."""
     if a == b:
@@ -196,7 +209,12 @@ def parse_evidence(text: str, cited: dict):
         if not found:
             warnings.append(f"{url}: пошук такого джерела не повертав — відкинуто")
             continue
-        out.append({"url": url, "title": title, "domain": host, "quote": str(s.get("quote", "")).strip(),
+        domain = host
+        if _is_redirect(url):
+            # перенаправлення пошуку: справжній сайт — у назві цитати; інакше всі джерела злились би в один «домен»
+            domain = next((_domain_like(t) for c, t in cited.items() if _same_source(url, c) and _domain_like(t)),
+                          "") or url
+        out.append({"url": url, "title": title, "domain": domain, "quote": str(s.get("quote", "")).strip(),
                     "stance": stance})
     return out, warnings
 
@@ -287,6 +305,8 @@ def check_claim(claim: dict, search, fetch) -> ClaimCheck:
     evidence, warnings = parse_evidence(text, cited)
     for e in evidence:
         e.update(verify_quote(e["url"], e["quote"], fetch))
+        if e.get("final_url") and not _is_redirect(e["final_url"]):
+            e["domain"] = _host(e["final_url"])   # незалежність рахуємо за сайтом, куди привело посилання
     verdict, p_false = claim_verdict(evidence)
     return ClaimCheck(claim, verdict, p_false, evidence, warnings)
 
