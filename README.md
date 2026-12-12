@@ -79,19 +79,23 @@ streamlit run app.py          # ключі в .streamlit/secrets.toml або в 
 ```toml
 # .streamlit/secrets.toml
 GROQ_API_KEY = "..."
-GEMINI_API_KEY = "..."      # необов'язково: друга модель для Red Team і перевірки
+NVIDIA_API_KEY = "nvapi-..." # необов'язково: друга модель для Red Team і перевірки
+GEMINI_API_KEY = "..."       # лише для гілки фактів: пошук джерел
 ```
 
 Моделі задаються окремо для трьох ролей: **граф і класифікація**, **Red Team**, **перевірка змінених
-тверджень**. Якщо є `GEMINI_API_KEY`, Red Team і перевірка типово йдуть у Gemini, а граф будує Groq:
-незалежна модель не підтверджує власних помилок декомпозиції. Gemini викликається через
-OpenAI-сумісний REST (`llm_providers.py`), окремий SDK не потрібен.
+тверджень**. Якщо є `NVIDIA_API_KEY`, Red Team і перевірка типово йдуть у NVIDIA, а граф будує Groq:
+незалежна модель не підтверджує власних помилок декомпозиції. NVIDIA викликається через
+OpenAI-сумісний REST (`llm_providers.py`), окремий SDK не потрібен. Ключ: https://build.nvidia.com
+
+**Обмеження безкоштовного доступу NVIDIA:** за API Trial Terms — лише внутрішнє тестування й оцінка,
+не production; персональні й конфіденційні дані надсилати не можна.
 ```
 
 ## Запуск тестів
 ```bash
 python3 test_fact_route.py    # гілка фактів: твердження, джерела, цитати, вердикт (без мережі)
-python3 test_providers.py     # виклики Groq/Gemini, повтори, JSON mode (без мережі)
+python3 test_providers.py     # виклики Groq/NVIDIA, повтори, JSON mode (без мережі)
 python3 test_pipeline.py      # шлях застосунку: відповідь LLM -> граф -> Fidelity (без мережі)
 python3 test_fidelity.py
 python3 test_materialize.py   # L9 і Ledger на truth_seeker_examples.json
