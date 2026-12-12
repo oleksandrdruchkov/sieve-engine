@@ -1,5 +1,5 @@
 """
-Тести llm_providers без мережі: Gemini через підставний post, повтори при 429, відмова від JSON mode.
+Тести llm_providers без мережі: NVIDIA через підставний post, повтори при 429, відмова від JSON mode.
 Запуск:  python3 test_providers.py
 """
 import os
@@ -42,39 +42,39 @@ def post_seq(*responses):
 
 
 msgs = [{"role": "user", "content": "привіт"}]
-print("G1. Gemini: запит і відповідь")
+print("G1. NVIDIA: запит і відповідь")
 calls.clear()
-out = llm.chat("gemini", "KEY", "gemini-3.8-flash", msgs, 0.2, json_mode=True, _post=post_seq(ok('{"a": 1}')))
+out = llm.chat("nvidia", "KEY", "nvidia/nemotron-3-ultra-550b-a55b", msgs, 0.2, json_mode=True, _post=post_seq(ok('{"a": 1}')))
 b = calls[0]["body"]
 expect("OpenAI-сумісний endpoint, ключ у Bearer, модель, температура, JSON mode",
-       calls[0]["url"] == llm.GEMINI_URL and calls[0]["auth"] == "Bearer KEY" and b["model"] == "gemini-3.8-flash"
-       and b["temperature"] == 0.2 and b["response_format"] == {"type": "json_object"} and b["messages"] == msgs)
+       calls[0]["url"] == llm.NVIDIA_URL and calls[0]["auth"] == "Bearer KEY" and b["model"] == "nvidia/nemotron-3-ultra-550b-a55b"
+       and b["temperature"] == 0.2 and b["max_tokens"] == 16384 and b["response_format"] == {"type": "json_object"} and b["messages"] == msgs)
 expect("повертається текст відповіді", out == '{"a": 1}')
 
 print("G2. Повтори і відмова від JSON mode")
 calls.clear()
 slept = []
-out = llm.chat("gemini", "KEY", "m", msgs, 0, _post=post_seq(Resp(429, text="rate limit"), ok("так")),
+out = llm.chat("nvidia", "KEY", "m", msgs, 0, _post=post_seq(Resp(429, text="rate limit"), ok("так")),
                _sleep=slept.append)
 expect("429 → пауза і повтор", out == "так" and slept == [5] and len(calls) == 2)
 calls.clear()
-out = llm.chat("gemini", "KEY", "m", msgs, 0, json_mode=True,
+out = llm.chat("nvidia", "KEY", "m", msgs, 0, json_mode=True,
                _post=post_seq(Resp(400, text="response_format is not supported"), ok("x")))
 expect("400 про response_format → повтор без JSON mode",
        out == "x" and "response_format" in calls[0]["body"] and "response_format" not in calls[1]["body"])
 try:
-    llm.chat("gemini", "KEY", "m", msgs, 0, _post=post_seq(Resp(403, text="API key not valid")))
+    llm.chat("nvidia", "KEY", "m", msgs, 0, _post=post_seq(Resp(403, text="API key not valid")))
     expect("403 → помилка без повторів", False)
 except llm.LLMError as e:
     expect("403 → LLMError з текстом сервера, без повторів", "API key not valid" in str(e))
 try:
-    llm.chat("gemini", "KEY", "m", msgs, 0, _post=post_seq(Resp(200, {"oops": 1}, text="{}")))
+    llm.chat("nvidia", "KEY", "m", msgs, 0, _post=post_seq(Resp(200, {"oops": 1}, text="{}")))
     expect("несподівана відповідь → LLMError", False)
 except llm.LLMError:
     expect("несподівана відповідь → LLMError", True)
 
 print("G3. Перевірки вхідних даних")
-for prov, key, exc in (("openai", "K", ValueError), ("gemini", None, llm.LLMError)):
+for prov, key, exc in (("openai", "K", ValueError), ("nvidia", None, llm.LLMError)):
     try:
         llm.chat(prov, key, "m", msgs, 0)
         expect(f"{prov}/{key} → {exc.__name__}", False)

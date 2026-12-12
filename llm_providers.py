@@ -3,14 +3,15 @@
 
     chat(provider, api_key, model, messages, temperature, json_mode=False, retries=3) -> str
 
-provider: "groq" (SDK groq) або "gemini" (OpenAI-сумісний REST Gemini API через requests).
+provider: "groq" (SDK groq) або "nvidia" (OpenAI-сумісний REST build.nvidia.com через requests).
+Безкоштовний доступ NVIDIA — лише для тестування й оцінки, не для production, без персональних даних.
 Друга модель потрібна, щоб Red Team і перевірка змінених тверджень не були тією самою моделлю,
 що будувала граф: помилки однієї моделі корельовані й самі себе підтверджують.
 """
 import time
 
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-PROVIDERS = ("groq", "gemini")
+NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+PROVIDERS = ("groq", "nvidia")
 
 
 class LLMError(RuntimeError):
@@ -35,20 +36,21 @@ def _groq(api_key, model, messages, temperature, json_mode):
     return Groq(api_key=api_key).chat.completions.create(**kwargs).choices[0].message.content
 
 
-def _gemini(api_key, model, messages, temperature, json_mode, post=None):
+def _nvidia(api_key, model, messages, temperature, json_mode, post=None):
     import requests
     post = post or requests.post
-    body = {"model": model, "messages": messages, "temperature": temperature}
+    body = {"model": model, "messages": messages, "temperature": temperature,
+            "max_tokens": 16384}   # без запасу довгий JSON може обірватися
     if json_mode:
         body["response_format"] = {"type": "json_object"}
-    r = post(GEMINI_URL, json=body, timeout=120,
+    r = post(NVIDIA_URL, json=body, timeout=300,
              headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
     if r.status_code != 200:
-        raise LLMError(f"Gemini {r.status_code}: {r.text[:500]}")
+        raise LLMError(f"NVIDIA {r.status_code}: {r.text[:500]}")
     try:
         return r.json()["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, ValueError) as e:
-        raise LLMError(f"Gemini: несподівана відповідь ({type(e).__name__}): {r.text[:300]}")
+        raise LLMError(f"NVIDIA: несподівана відповідь ({type(e).__name__}): {r.text[:300]}")
 
 
 def chat(provider, api_key, model, messages, temperature, json_mode=False, retries=3, _post=None, _sleep=time.sleep):
@@ -60,7 +62,7 @@ def chat(provider, api_key, model, messages, temperature, json_mode=False, retri
         try:
             if provider == "groq":
                 return _groq(api_key, model, messages, temperature, json_mode)
-            return _gemini(api_key, model, messages, temperature, json_mode, post=_post)
+            return _nvidia(api_key, model, messages, temperature, json_mode, post=_post)
         except Exception as e:
             msg = str(e)
             if attempt < retries - 1 and _retryable(msg):

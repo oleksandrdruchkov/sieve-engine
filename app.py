@@ -27,18 +27,23 @@ def secret(name):
         return None
 
 
-KEYS = {"groq": secret("GROQ_API_KEY"), "gemini": secret("GEMINI_API_KEY")}
-# Перевірте актуальні списки: https://console.groq.com/docs/models і https://ai.google.dev/gemini-api/docs/models
+KEYS = {"groq": secret("GROQ_API_KEY"), "nvidia": secret("NVIDIA_API_KEY")}
+# Gemini — не суддя, а лише пошук джерел у гілці фактів (Google Search)
+SEARCH_KEY = secret("GEMINI_API_KEY")
+SEARCH_MODEL = "gemini-3.8-flash"
+# Перевірте актуальні списки: https://console.groq.com/docs/models і https://build.nvidia.com/models
 # llama-3.3-70b-versatile Groq вимкнув 16.08.2026 (model_not_found); заміни за console.groq.com/docs/deprecations
 MODELS = {"groq": ("openai/gpt-oss-120b", "qwen/qwen3.6-27b"),
-          "gemini": ("gemini-3.8-flash", "gemini-4-argon", "gemini-3.6-flash")}
-LABEL = {"groq": "Groq", "gemini": "Gemini"}
+          "nvidia": ("nvidia/nemotron-3-ultra-550b-a55b", "z-ai/glm-5.3-flash")}
+LABEL = {"groq": "Groq", "nvidia": "NVIDIA"}
 available = [p for p in llm.PROVIDERS if KEYS[p]]
 client = bool(available)
 if not KEYS["groq"]:
     st.warning("⚠️ Не налаштовано GROQ_API_KEY у вкладці Secrets.")
-if not KEYS["gemini"]:
-    st.caption("ℹ️ Додайте GEMINI_API_KEY у Secrets, щоб атакувати й перевіряти іншою моделлю, ніж будує граф.")
+if not KEYS["nvidia"]:
+    st.caption("ℹ️ Додайте NVIDIA_API_KEY у Secrets, щоб атакувати й перевіряти іншою моделлю, ніж будує граф.")
+else:
+    st.caption("ℹ️ Безкоштовний доступ NVIDIA — лише для тестування. Не вводьте персональні чи конфіденційні дані.")
 
 for key, default in {"graph_state": None, "analysis_complete": False, "run_log": [], "fact_state": None}.items():
     if key not in st.session_state:
@@ -75,7 +80,7 @@ def pick_model(title, key, prefer):
     return prov, name
 
 
-other = "gemini" if "gemini" in available else "groq"
+other = "nvidia" if "nvidia" in available else "groq"
 st.caption("Роль кожної моделі окремо: незалежна модель для атаки й перевірки зменшує ризик, "
            "що помилки графа підтвердить та сама модель.")
 active_model = pick_model("Граф і класифікація", "m_build", "groq")
@@ -219,10 +224,10 @@ def compute_sieve(state):
 
 def run_fact_branch(user_hypothesis):
     """Гілка фактів: твердження з присудком -> пошук -> перевірка цитат на сторінках -> вердикт L9."""
-    if not KEYS["gemini"]:
+    if not SEARCH_KEY:
         log("error", "❌ Для перевірки фактів потрібен GEMINI_API_KEY: пошук джерел іде через Google Search у Gemini.")
     else:
-        search_model = verify_model[1] if verify_model[0] == "gemini" else MODELS["gemini"][0]
+        search_model = SEARCH_MODEL
         raw_cl = ""
         try:
             # Довгий текст розбираємо по абзацах: цілком модель часто розбирає лише початок
@@ -263,7 +268,7 @@ def run_fact_branch(user_hypothesis):
                 with st.spinner(f"⏳ {what}: {c['claim_id']} ({i}/{len(claims)})..."):
                     try:
                         checks.append(fr.check_claim(
-                            c, lambda prompt: fr.gemini_search(KEYS["gemini"], search_model, prompt), fr.http_fetch))
+                            c, lambda prompt: fr.gemini_search(SEARCH_KEY, search_model, prompt), fr.http_fetch))
                     except Exception as e:
                         checks.append(fr.ClaimCheck(c, "ПОМИЛКА ПОШУКУ", None, [], [f"{type(e).__name__}: {e}"]))
             st.session_state.fact_state = {
@@ -293,7 +298,7 @@ if btn_run_analysis:
     reset_choices()
 
     if not client:
-        st.error("❌ Налаштуйте GROQ_API_KEY або GEMINI_API_KEY у Secrets перед запуском.")
+        st.error("❌ Налаштуйте GROQ_API_KEY або NVIDIA_API_KEY у Secrets перед запуском.")
     elif not user_hypothesis.strip():
         st.error("❌ Введіть текст гіпотези перед аналізом.")
     else:
@@ -499,8 +504,7 @@ if facts_state:
     if summary:
         st.markdown("**Підсумок:** " + " · ".join(f"{icon.get(v, '')} {v.lower()}: {n}" for v, n in summary.items()))
     if summary.get("ПОМИЛКА ПОШУКУ"):
-        st.caption("⚠️ Для частини тверджень пошук не відповів (навіть після повтору). Запустіть ще раз — "
-                   "або оберіть швидшу модель Gemini у панелі «Перевірка змінених тверджень».")
+        st.caption("⚠️ Для частини тверджень пошук не відповів (навіть після повтору). Запустіть ще раз.")
     st.download_button("📥 Завантажити звіт перевірки фактів", key="dl_facts", file_name="sieve_facts.md",
                        data=fr.fact_report(facts_state.get("text", ""), facts_state["checks"], facts_state["model"],
                                            facts_state.get("created", ""), facts_state.get("warnings", ())))
