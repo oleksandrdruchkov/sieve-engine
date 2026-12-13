@@ -12,7 +12,7 @@ from sieve_pipeline import (apply_mutation, attack_order, attack_prompt, consent
                             context_nodes, mark_constraints, pick_questions, attack_report, classify_prompt, condition_conflicts, confirm,
                             conflicts_prompt, describe_mutation, extract_json, judge_verdicts_from, normalize_graph,
                             parse_attack, parse_classification, parse_conflicts, plan_nodes, requirement_conflicts,
-                            requirement_links, run_sieve, NoRequirementsError, NoNodesError, NO_NODES_RETRY,
+                            requirement_links, run_sieve, NoRequirementsError, NoNodesError, no_nodes_retry_messages,
                             HOLDS_UA, ROLE_UA)
 
 st.set_page_config(page_title="Sieve Engine: Workbench", page_icon="⚖️", layout="wide")
@@ -385,8 +385,7 @@ if btn_run_analysis:
                     except NoNodesError:
                         # Модель часто кладе все у requirements; одна спроба з поясненням помилки
                         log("info", "🔁 Модель не виділила тверджень плану (усе записала у вимоги) — прошу виправити.")
-                        raw = call_llm(msgs + [{"role": "assistant", "content": raw},
-                                               {"role": "user", "content": NO_NODES_RETRY}],
+                        raw = call_llm(no_nodes_retry_messages(msgs),
                                        model=active_model, temperature=0.1, json_mode=True)
                         reqs, nodes, warnings = normalize_graph(extract_json(raw), user_hypothesis)
                     state = {
