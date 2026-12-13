@@ -238,6 +238,11 @@ expect("лише вимоги без вузлів → NoNodesError (застос
        isinstance(e_, sp.NoNodesError) and not isinstance(e_, sp.NoRequirementsError), repr(e_))
 expect("пояснення для повтору вимагає перенести твердження у nodes",
        '"nodes"' in sp.NO_NODES_RETRY and "source_quote" in sp.NO_NODES_RETRY)
+first = [{"role": "system", "content": "s"}, {"role": "user", "content": "завдання"}]
+again = sp.no_nodes_retry_messages(first)
+expect("повторний запит: без відповіді моделі, пояснення додано до завдання, вихідний список не змінено",
+       [m["role"] for m in again] == ["system", "user"] and again[1]["content"] == "завдання\n\n" + sp.NO_NODES_RETRY
+       and first[1]["content"] == "завдання")
 
 print("\nP11. Походження тверджень і звіт атаки")
 rq2, nd2, _ = normalize_graph({

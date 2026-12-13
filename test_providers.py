@@ -58,6 +58,17 @@ out = llm.chat("nvidia", "KEY", "m", msgs, 0, _post=post_seq(Resp(429, text="rat
                _sleep=slept.append)
 expect("429 → пауза і повтор", out == "так" and slept == [5] and len(calls) == 2)
 calls.clear()
+slept.clear()
+try:
+    llm.chat("nvidia", "KEY", "m", msgs, 0, _sleep=slept.append,
+             _post=post_seq(Resp(413, text="Request too large ... rate_limit_exceeded")))
+    expect("413 → помилка без повторів", False)
+except llm.LLMError:
+    expect("413 → помилка без пауз і повторів, хоч у тексті є rate_limit", slept == [] and len(calls) == 1)
+expect("413 від Groq не повторюється, 429 повторюється",
+       not llm._retryable("Error code: 413 - {'code': 'rate_limit_exceeded'}")
+       and llm._retryable("Error code: 429 - {'code': 'rate_limit_exceeded'}"))
+calls.clear()
 out = llm.chat("nvidia", "KEY", "m", msgs, 0, json_mode=True,
                _post=post_seq(Resp(400, text="response_format is not supported"), ok("x")))
 expect("400 про response_format → повтор без JSON mode",

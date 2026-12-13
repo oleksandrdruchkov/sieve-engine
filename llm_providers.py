@@ -20,6 +20,10 @@ class LLMError(RuntimeError):
 
 def _retryable(msg: str) -> bool:
     m = msg.lower()
+    # 413: сам запит більший за ліміт токенів (Groq пише при цьому "rate_limit_exceeded") —
+    # повтор того самого запиту нічого не змінить
+    if "error code: 413" in m or "request too large" in m or "nvidia 413" in m:
+        return False
     return "429" in m or "rate" in m or "503" in m or "overloaded" in m or "unavailable" in m
 
 
