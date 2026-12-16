@@ -272,6 +272,9 @@ def verify_quote(url: str, quote: str, fetch) -> dict:
 
 def fetch_error_reason(e: Exception) -> str:
     """Зрозуміла причина, чому сторінку не завантажено (з кодом HTTP, якщо він є)."""
+    from safe_fetch import UnsafeURL
+    if isinstance(e, UnsafeURL):
+        return f"сторінку не завантажено (відхилено політикою безпеки: {e})"
     code = getattr(getattr(e, "response", None), "status_code", None)
     if code in (401, 403, 429):
         return f"сторінку не завантажено (HTTP {code}: сайт не пускає автоматичні запити)"
@@ -291,12 +294,10 @@ BROWSER_HEADERS = {
 
 
 def http_fetch(url: str, timeout=15, max_bytes=3_000_000):
-    import requests
-    r = requests.get(url, timeout=timeout, headers=BROWSER_HEADERS,
-                     stream=True, allow_redirects=True)
-    r.raise_for_status()
-    body = r.raw.read(max_bytes, decode_content=True)
-    return r.url, body.decode(r.encoding or "utf-8", errors="replace")
+    """Завантаження сторінки з захистом від SSRF (див. safe_fetch.py): лише публічні адреси, ручні
+    переспрямування, текстові типи. Порушення політики — safe_fetch.UnsafeURL."""
+    from safe_fetch import safe_fetch
+    return safe_fetch(url, headers=BROWSER_HEADERS, timeout=timeout, max_bytes=max_bytes)
 
 
 # ==================== 4. Вердикт ====================
