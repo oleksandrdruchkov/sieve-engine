@@ -10,6 +10,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "bench"))
+import check_hidden as ch  # noqa: E402
 import eval as ev  # noqa: E402
 import fact_route as fr  # noqa: E402
 
@@ -122,6 +123,37 @@ with tempfile.TemporaryDirectory() as d:
     expect("звіт записано: показники, матриця, впевнені помилки, застереження про малу вибірку",
            code == 0 and "Впевнені помилки" in text and "Матриця помилок" in text and "Вибірка мала" in text)
     expect("JSON придатний для порівняння версій", json.load(open(os.path.join(d, "m.json"), encoding="utf-8"))["n_valid"] == 60)
+
+print("B8. Перевірка формату прихованого набору (без показу текстів)")
+def mk(i, exp=T, cat="підступне", **kw):
+    return json.dumps({"id": f"h{i:03d}", "text": f"Унікальне тестове твердження номер {i} про щось", "expected": exp,
+                       "category": cat, "time_dependent": False, "label_confidence": "high", "basis": "тест",
+                       "split": "hidden", **kw}, ensure_ascii=False)
+good = [(i, mk(i, [T, F, I, N][i % 4])) for i in range(1, 121)]
+errs, warns, summ = ch.check(good, dev_texts=[])
+expect("коректний файл: помилок немає, 120 тверджень", not errs and summ["n"] == 120, str(errs[:2]))
+expect("попередження про категорії, бо всі 120 = «підступне»", any("категорія «недостатньо доказів»" in w for w in warns))
+errs, _, _ = ch.check([(1, "{не json"), (2, mk(2, exp="ТАК")), (3, mk(3)), (4, mk(3)), (5, "[1]"),
+                       (6, json.dumps({"id": "x"}))])
+joined = " | ".join(errs)
+expect("виявлено: не JSON, невідомий вердикт, дубль id, дубль тексту, не об'єкт, відсутні поля",
+       all(s in joined for s in ("не JSON", "expected має бути", "id h003 уже є", "повторює рядок", "очікувався об'єкт",
+                                 "немає полів")), joined[:200])
+dev_text = "Ейфелеву вежу добудували у 1889 році."
+_, warns, summ = ch.check([(1, json.dumps({**json.loads(mk(1)), "text": dev_text}, ensure_ascii=False))], dev_texts=[dev_text])
+expect("збіг з dev-набором потрапляє в попередження", summ["dev_overlap"] == 1 and any("dev-набором" in w for w in warns))
+_, warns, _ = ch.check([(i, mk(i, T)) for i in range(1, 11)])
+expect("перекіс і малу кількість помічено", any("перекіс" in w for w in warns) and any("щонайменше 100" in w for w in warns))
+errs, warns, _ = ch.check(good[:3])
+expect("повідомлення не містять текстів тверджень", not any("Унікальне тестове" in x for x in errs + warns))
+
+print("B9. Звіт без текстів (--redact)")
+rows_x = [{"id": "h1", "text": "ТАЄМНИЙ ТЕКСТ", "expected": F, "category": "c", "label_confidence": "high"}]
+res_x = [{"id": "h1", "facts": [{"verdict": T, "p_false": 0.01}]}]
+red = ev.evaluate(rows_x, res_x, redact=True)
+expect("у показниках і звіті немає тексту, є id", "ТАЄМНИЙ" not in json.dumps(red, ensure_ascii=False)
+       and "ТАЄМНИЙ" not in ev.render(red) and "`h1`" in ev.render(red))
+expect("без --redact текст лишається (dev-набір)", "ТАЄМНИЙ ТЕКСТ" in ev.render(ev.evaluate(rows_x, res_x)))
 
 print()
 print("Підсумок: " + ("усе пройдено" if not FAILS else f"ПРОВАЛЕНО {len(FAILS)}: " + "; ".join(FAILS)))

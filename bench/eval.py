@@ -78,7 +78,7 @@ def share(k, n):
     return {"k": k, "n": n, "p": (k / n if n else None), "lo": lo, "hi": hi}
 
 
-def evaluate(expected_rows, result_rows) -> dict:
+def evaluate(expected_rows, result_rows, redact=False) -> dict:
     results = {r["id"]: r for r in result_rows}
     items = []
     for e in expected_rows:
@@ -126,7 +126,7 @@ def evaluate(expected_rows, result_rows) -> dict:
                                         sum(i["expected"] == "НЕДОСТАТНЬО ДОКАЗІВ" for i in valid)),
         "matrix": {e: dict(c) for e, c in matrix.items()},
         "by_category": dict(by_cat), "risk_coverage": risk, "risk_points": len(points),
-        "confident_wrong": [{"id": i["id"], "text": i["text"], "expected": i["expected"], "got": i["got"]} for i in wrong_conf],
+        "confident_wrong": [{"id": i["id"], "text": "" if redact else i["text"], "expected": i["expected"], "got": i["got"]} for i in wrong_conf],
         "problems": [{"id": i["id"], "got": i["got"], "error": (i["row"] or {}).get("error")}
                      for i in items if i["got"] not in VERDICTS],
     }
@@ -170,7 +170,8 @@ def render(m: dict, expected_path="", results_path="") -> str:
         L.append(f"| {r['coverage'] * 100:.0f} % | {r['n']} | {r['errors']} | "
                  + ("—" if r["p"] is None else f"{r['p'] * 100:.0f} % (95 % ДІ {r['lo'] * 100:.0f}–{r['hi'] * 100:.0f} %)") + " |")
     L += ["", "## Впевнені помилки (розбирати першими)", ""]
-    L += [f"- `{w['id']}` очікувалось {w['expected']}, отримано {w['got']}: {w['text']}" for w in m["confident_wrong"]] \
+    L += [f"- `{w['id']}` очікувалось {w['expected']}, отримано {w['got']}" + (f": {w['text']}" if w["text"] else "")
+          for w in m["confident_wrong"]] \
         or ["Немає."]
     if m["problems"]:
         L += ["", "## Не оцінено", ""] + [f"- `{p['id']}`: {p['got']}" + (f" ({p['error']})" if p["error"] else "")
@@ -189,8 +190,10 @@ def main(argv=None):
     ap.add_argument("--results", required=True)
     ap.add_argument("--report", help="записати звіт у Markdown")
     ap.add_argument("--json", help="записати показники у JSON")
+    ap.add_argument("--redact", action="store_true",
+                    help="без текстів тверджень у звіті й JSON (лише id): для прихованого набору, звіт можна показувати")
     a = ap.parse_args(argv)
-    m = evaluate(read_jsonl(a.expected), read_jsonl(a.results))
+    m = evaluate(read_jsonl(a.expected), read_jsonl(a.results), redact=a.redact)
     text = render(m, a.expected, a.results)
     if a.report:
         with open(a.report, "w", encoding="utf-8") as f:
