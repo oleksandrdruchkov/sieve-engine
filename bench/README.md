@@ -54,6 +54,17 @@ python3 bench/eval.py --expected bench/dev.jsonl --results bench/runs/dev-B.json
 лише норми чи думки → НЕ ПЕРЕВІРЯЄТЬСЯ; помилка пошуку → рядок не оцінюється й перелічений у звіті; інакше НЕДОСТАТНЬО
 ДОКАЗІВ.
 
+## Прихований набір: перевірка й запуск
+Файл `bench/hidden/hidden.jsonl` складає власник (поля як у `dev.jsonl`, `split: "hidden"`; категорії й склад див.
+`bench/check_hidden.py`). Claude його не бачить, тож усе нижче друкує лише кількості й `id`.
+```bash
+python3 bench/check_hidden.py bench/hidden/hidden.jsonl      # формат, кількості, перекіс, збіги з dev (тексти не друкує)
+python3 run.py --claims bench/hidden/hidden.jsonl --out bench/runs/hidden-A.jsonl --snapshot bench/runs/snap-hidden --snapshot-mode record
+python3 bench/eval.py --expected bench/hidden/hidden.jsonl --results bench/runs/hidden-A.jsonl --redact --report bench/runs/hidden-report.md
+```
+`--redact` прибирає з звіту тексти тверджень (лишає `id`), тож `hidden-report.md` можна показувати. Самі `hidden.jsonl`,
+`hidden-A.jsonl` і знімок містять тексти: не публікуйте їх.
+
 ## Правила проти підгонки
 1. Пороги й промпти налаштовують лише на `dev.jsonl`. Прихований набір проганяють рідко (наприклад, перед злиттям
    вагомих змін) і **за ним нічого не правлять**.
