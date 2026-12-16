@@ -91,6 +91,27 @@ OpenAI-сумісний REST (`llm_providers.py`), окремий SDK не по�
 **Обмеження безкоштовного доступу NVIDIA:** за API Trial Terms — лише внутрішнє тестування й оцінка,
 не production; персональні й конфіденційні дані надсилати не можна.
 
+## Запуск без інтерфейсу (`run.py`)
+Оркестрація (розбір на твердження, пошук, перевірка цитат, декомпозиція плану, Red Team, сито) живе в `engine.py`;
+`app.py` лише показує результат. Той самий рушій можна запустити з консолі на файлі тверджень:
+```bash
+export GROQ_API_KEY=... GEMINI_API_KEY=...        # NVIDIA_API_KEY — необов'язково
+python3 run.py --claims claims.jsonl --out results.jsonl --mode Факти
+```
+Рядок `claims.jsonl`: `{"id": "t1", "text": "…", "mode": "Факти"}` (`mode` необов'язковий: «Автоматично», «План», «Факти»).
+Рядок `results.jsonl`: вердикти з доказами (або P(успіх) і мутації плану), журнал, метадані викликів (модель, температура,
+затримка, хеш промпту; без текстів і ключів) і поле `error`. Збійний рядок не зупиняє прогін; `--resume` дописує в
+уже наявний файл, пропускаючи пораховані `id`.
+
+**Знімок викликів.** Відповіді моделей, пошуку й сторінок змінюються, тож для порівнянь версій їх записують і
+відтворюють без мережі та ключів:
+```bash
+python3 run.py --claims claims.jsonl --out a.jsonl --snapshot snap/ --snapshot-mode record
+python3 run.py --claims claims.jsonl --out b.jsonl --snapshot snap/ --snapshot-mode replay
+```
+У replay відсутній запис зупиняє прогін (мережа не викликається ніколи). Каталог знімка може містити тексти
+сторінок і ваші твердження, тому не публікуйте його, якщо вони конфіденційні.
+
 ## Запуск тестів
 ```bash
 python3 test_fact_route.py    # гілка фактів: твердження, джерела, цитати, вердикт (без мережі)
@@ -99,6 +120,9 @@ python3 test_pipeline.py      # шлях застосунку: відповід�
 python3 test_fidelity.py
 python3 test_materialize.py   # L9 і Ledger на truth_seeker_examples.json
 python3 test_safe_fetch.py    # захист завантаження сторінок від SSRF (без мережі)
+python3 test_engine.py        # engine.py і знімок викликів: факти, план, запис/відтворення (без мережі)
+python3 test_run.py           # консольний запускач run.py (без мережі)
+python3 test_app.py           # app.py у Streamlit AppTest з підставними відповідями (потрібен streamlit)
 ```
 
 `test_groq.py` — окрема перевірка з живим ключем Groq, у CI не входить. CI (`.github/workflows/ci.yml`) запускає
