@@ -66,6 +66,7 @@ def run_file(claims_path, out_path, make_engine, default_mode="Факти", resu
         with open(out_path, encoding="utf-8") as f:
             done = {json.loads(line)["id"] for line in f if line.strip()}
     stats = {"total": len(items), "skipped": len(done & {i["id"] for i in items}), "ok": 0, "errors": 0}
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)   # напр. bench/runs/ немає в репозиторії
     with open(out_path, "a" if resume else "w", encoding="utf-8") as out:
         for it in items:
             if it["id"] in done:
