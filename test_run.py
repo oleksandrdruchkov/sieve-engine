@@ -102,6 +102,16 @@ with tempfile.TemporaryDirectory() as d:
         except SystemExit as e:
             expect(name, part in str(e), str(e))
 
+print("R6. Каталог результатів створюється сам")
+with tempfile.TemporaryDirectory() as d:
+    c = os.path.join(d, "c.jsonl")
+    write(c, [{"id": "t1", "text": T.TEXT}])
+    nested = os.path.join(d, "bench", "runs", "out.jsonl")
+    os.environ["GROQ_API_KEY"] = "k"
+    llm.chat, fr.gemini_search, fr.http_fetch = T.fake_chat, lambda *a, **k: T.SEARCH_RESP, lambda u: (u, T.PAGE)
+    run.main(["--claims", c, "--out", nested])
+    expect("вкладений каталог створено, результат записано", os.path.exists(nested) and len(read(nested)) == 1)
+
 print()
 print("Підсумок: " + ("усе пройдено" if not FAILS else f"ПРОВАЛЕНО {len(FAILS)}: " + "; ".join(FAILS)))
 sys.exit(1 if FAILS else 0)
