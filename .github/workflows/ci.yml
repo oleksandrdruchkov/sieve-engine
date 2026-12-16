@@ -24,7 +24,7 @@ jobs:
         run: ruff check --select E9,F63,F7,F82,F401,F811 .
       - name: Офлайн-тести (без мережі й ключів)
         run: |
-          for t in test_fact_route test_providers test_pipeline test_fidelity test_materialize test_safe_fetch; do
+          for t in test_fact_route test_providers test_pipeline test_fidelity test_materialize test_safe_fetch test_engine test_run test_app; do
             echo "== $t"; python3 $t.py || exit 1
           done
       - name: Аудит залежностей
