@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.lock
+      - name: Залежності
+        run: pip install -r requirements.lock ruff pip-audit
+      - name: Стиль (критичні помилки)
+        run: ruff check --select E9,F63,F7,F82,F401,F811 .
+      - name: Офлайн-тести (без мережі й ключів)
+        run: |
+          for t in test_fact_route test_providers test_pipeline test_fidelity test_materialize test_safe_fetch; do
+            echo "== $t"; python3 $t.py || exit 1
+          done
+      - name: Аудит залежностей
+        run: pip-audit -r requirements.lock --no-deps
+        continue-on-error: true
